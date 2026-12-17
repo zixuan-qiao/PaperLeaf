@@ -38,7 +38,7 @@ def get_synctex_data(synctex_path):
 
     current_page = 1
     tag_line_to_pos = {}   # (tag, line) -> list of (page, x, y, w, h)
-    records_by_page = {}   # page -> list of (tag, line, x, y, w, h)
+    records_by_page = {}   # page -> list of (tag, line, x, y, w, h, d, is_box)
 
     for line in content.splitlines():
         if line.startswith('{'):
@@ -47,7 +47,9 @@ def get_synctex_data(synctex_path):
                 current_page = int(m.group(1))
                 if current_page not in records_by_page:
                     records_by_page[current_page] = []
-        elif line and line[0] in 'xkhgv':
+        elif line and line[0] in 'xkhgv([':
+            rec_kind = line[0]
+            is_box = rec_kind in '(['
             parts = line[1:].split(':')
             tag_line = parts[0].split(',')
             if len(tag_line) == 2 and len(parts) >= 2:
@@ -58,25 +60,28 @@ def get_synctex_data(synctex_path):
                     if len(xy) >= 2:
                         x = float(xy[0]) / 65536.0
                         y = float(xy[1]) / 65536.0
-                        w = 120.0
-                        h = 14.0
+                        raw_w = 0.0
+                        raw_h = 0.0
+                        raw_d = 0.0
                         if len(parts) >= 3:
                             whd = parts[2].split(',')
                             if len(whd) >= 2:
-                                parsed_w = abs(float(whd[0]) / 65536.0)
-                                parsed_h = abs(float(whd[1]) / 65536.0)
-                                if parsed_w > 5:
-                                    w = min(parsed_w, 400.0)
-                                if parsed_h > 4:
-                                    h = min(parsed_h, 30.0)
+                                raw_w = abs(float(whd[0]) / 65536.0)
+                                raw_h = abs(float(whd[1]) / 65536.0)
+                            if len(whd) >= 3:
+                                raw_d = abs(float(whd[2]) / 65536.0)
+
+                        w_hl = min(raw_w, 400.0) if raw_w > 5 else 120.0
+                        h_hl = min(raw_h, 30.0) if raw_h > 4 else 14.0
 
                         if current_page > 0:
-                            rec = (tag, lno, x, y, w, h)
+                            rec = (tag, lno, x, y, raw_w, raw_h, raw_d, is_box)
                             records_by_page[current_page].append(rec)
-                            key = (tag, lno)
-                            if key not in tag_line_to_pos:
-                                tag_line_to_pos[key] = []
-                            tag_line_to_pos[key].append((current_page, x, y, w, h))
+                            if not is_box or (raw_w > 5 and raw_h > 4 and raw_w < 500 and raw_h < 650):
+                                key = (tag, lno)
+                                if key not in tag_line_to_pos:
+                                    tag_line_to_pos[key] = []
+                                tag_line_to_pos[key].append((current_page, x, y, w_hl, h_hl))
                 except Exception:
                     pass
 
@@ -191,13 +196,34 @@ def find_line_for_pos(project_dir, target_page, click_x, click_y, doc=None):
         if not records:
             return {'file': default_file, 'line': 1}
 
-    # Distance metric: Y distance is weighted 3x more heavily than X distance
+    # First check tight enclosing SyncTeX boxes (crucial for large \includegraphics figures,
+    # where the anchor point sits at the bottom-left while click_y is near the image center).
+    best_box_area = 1e18
+    best_box_rec = None
+    for r in records:
+        tag, lno, rx, ry, rw, rh, rd, is_box = r
+        if not is_box or rw <= 2 or (rh + rd) <= 2:
+            continue
+        # Ignore full-page/column wrapper boxes so inner content or figure boxes win
+        if rw > 500 and (rh + rd) > 650:
+            continue
+        top_y = ry - rh
+        bot_y = ry + rd
+        if (rx - 4.0) <= click_x <= (rx + rw + 4.0) and (top_y - 4.0) <= click_y <= (bot_y + 4.0):
+            area = rw * (rh + rd)
+            if area < best_box_area:
+                best_box_area = area
+                best_box_rec = r
+
+    # Distance metric for point/node records: Y distance is weighted 3x more heavily than X distance
     # because in text layouts, lines are horizontal bands.
     best_dist = 1e9
     best_rec = None
 
     for r in records:
-        tag, lno, rx, ry, rw, rh = r
+        tag, lno, rx, ry, rw, rh, rd, is_box = r
+        if is_box and rw > 500 and (rh + rd) > 650:
+            continue
         dx = rx - click_x
         dy = ry - click_y
         dist = (dx * dx) + (dy * dy * 9.0)
@@ -205,8 +231,14 @@ def find_line_for_pos(project_dir, target_page, click_x, click_y, doc=None):
             best_dist = dist
             best_rec = r
 
-    if best_rec:
-        tag, lno, _, _, _, _ = best_rec
+    # Prefer a direct enclosing figure/content box if the nearest point record isn't right under the cursor
+    chosen = best_rec
+    if best_box_rec is not None:
+        if best_rec is None or best_dist > 144.0 or best_box_area < 200000.0:
+            chosen = best_box_rec
+
+    if chosen:
+        tag, lno = chosen[0], chosen[1]
         fname = data['tag_to_file'].get(tag, default_file)
         return {'file': fname, 'line': lno}
 

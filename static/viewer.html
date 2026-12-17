@@ -141,6 +141,29 @@
       }
     }
 
+    async function scrollPopoutToDestination(pdfDoc, dest) {
+      try {
+        const destArr = typeof dest === 'string' ? await pdfDoc.getDestination(dest) : dest;
+        if (!Array.isArray(destArr) || destArr.length === 0) return;
+        const pageIdx = typeof destArr[0] === 'number' ? destArr[0] : await pdfDoc.getPageIndex(destArr[0]);
+        const pageDiv = document.getElementById(`pdf-page-${pageIdx + 1}`);
+        if (!pageDiv) return;
+        const effScale = parseFloat(pageDiv.dataset.scale) || pdfScale;
+        const unscaledH = parseFloat(pageDiv.dataset.pdfHeight) || 792;
+        const mode = destArr[1] && destArr[1].name ? destArr[1].name : '';
+        let pdfY = null;
+        if (mode === 'XYZ' || mode === 'FitH' || mode === 'FitBH') {
+          const yVal = mode === 'XYZ' ? destArr[3] : destArr[2];
+          if (typeof yVal === 'number') pdfY = yVal;
+        } else if (mode === 'FitR' && typeof destArr[5] === 'number') {
+          pdfY = destArr[5];
+        }
+        const topY = (typeof pdfY === 'number' && !isNaN(pdfY)) ? Math.max(0, (unscaledH - pdfY) * effScale) : 0;
+        const pageTop = (pageDiv.getBoundingClientRect().top - container.getBoundingClientRect().top) + container.scrollTop;
+        container.scrollTo({ top: Math.max(0, pageTop + topY - 72), behavior: 'smooth' });
+      } catch (e) {}
+    }
+
     async function renderAllPages() {
       if (!currentPdfDoc || !container) return;
       if (isRendering) {
@@ -159,9 +182,9 @@
       try {
         for (let pageNum = 1; pageNum <= numPages; pageNum++) {
           const page = await currentPdfDoc.getPage(pageNum);
+          const unscaled = page.getViewport({ scale: 1.0 });
           let scale = pdfScale;
           if (isFitWidth) {
-            const unscaled = page.getViewport({ scale: 1.0 });
             scale = Math.max(300, container.clientWidth - 48) / unscaled.width;
           }
           const viewport = page.getViewport({ scale: scale });
@@ -171,6 +194,7 @@
           pageWrapper.id = `pdf-page-${pageNum}`;
           pageWrapper.dataset.page = pageNum;
           pageWrapper.dataset.scale = scale;
+          pageWrapper.dataset.pdfHeight = unscaled.height;
           pageWrapper.style.width = Math.floor(viewport.width) + 'px';
           pageWrapper.style.height = Math.floor(viewport.height) + 'px';
 
@@ -189,11 +213,17 @@
           textLayerDiv.style.width = Math.floor(viewport.width) + 'px';
           textLayerDiv.style.height = Math.floor(viewport.height) + 'px';
 
+          const annotLayerDiv = document.createElement('div');
+          annotLayerDiv.className = 'pdf-annotation-layer';
+          annotLayerDiv.style.width = Math.floor(viewport.width) + 'px';
+          annotLayerDiv.style.height = Math.floor(viewport.height) + 'px';
+
           const overlay = document.createElement('div');
           overlay.className = 'pdf-highlight-overlay';
 
           pageWrapper.appendChild(canvas);
           pageWrapper.appendChild(textLayerDiv);
+          pageWrapper.appendChild(annotLayerDiv);
           pageWrapper.appendChild(overlay);
           container.appendChild(pageWrapper);
 
@@ -242,6 +272,33 @@
             textLayerDiv.addEventListener('mousedown', () => {
               endOfContent.classList.add('active');
             });
+          } catch(e){}
+
+          try {
+            const annots = await page.getAnnotations({ intent: 'display' });
+            for (const annot of (annots || [])) {
+              if (!annot || annot.subtype !== 'Link' || !annot.rect || (!annot.dest && !annot.url && !annot.unsafeUrl)) continue;
+              const nr = pdfjsLib.Util.normalizeRect(viewport.convertToViewportRectangle(annot.rect));
+              const a = document.createElement('a');
+              a.className = 'pdf-link-annot';
+              a.style.left = nr[0] + 'px';
+              a.style.top = nr[1] + 'px';
+              a.style.width = Math.max(4, nr[2] - nr[0]) + 'px';
+              a.style.height = Math.max(4, nr[3] - nr[1]) + 'px';
+              const extUrl = annot.url || annot.unsafeUrl;
+              if (extUrl) {
+                a.href = extUrl; a.target = '_blank'; a.rel = 'noopener noreferrer';
+              } else {
+                a.href = '#';
+                a.addEventListener('click', (ev) => {
+                  const sel = window.getSelection();
+                  if (sel && !sel.isCollapsed) return;
+                  ev.preventDefault(); ev.stopPropagation();
+                  scrollPopoutToDestination(currentPdfDoc, annot.dest);
+                });
+              }
+              annotLayerDiv.appendChild(a);
+            }
           } catch(e){}
         }
       } finally {

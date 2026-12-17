@@ -11,6 +11,17 @@ from flask import Flask, request, jsonify, send_file, send_from_directory
 from templates import TEMPLATES
 from eps_handler import preprocess_project_eps
 from synctex_handler import find_page_for_line, find_pos_for_line, find_line_for_pos
+from engine_manager import (
+    get_effective_engine,
+    set_active_engine,
+    get_engine_overview,
+    start_install_pdflatex,
+    uninstall_pdflatex,
+    compile_with_pdflatex,
+    parse_pdflatex_errors,
+    detect_pdflatex_need,
+)
+from revision_diff import generate_marked_latex
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BIN_DIR = os.path.join(BASE_DIR, "bin")
@@ -48,7 +59,7 @@ app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
 
 @app.after_request
 def add_no_cache_headers(response):
-    if request.path.startswith('/static/') or request.path == '/':
+    if request.path.startswith('/static/') or request.path in ('/', '/viewer'):
         response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
         response.headers['Pragma'] = 'no-cache'
         response.headers['Expires'] = '0'
@@ -124,12 +135,9 @@ def parse_tectonic_errors(stderr_text):
             })
     return errors
 
-def analyze_compile_diagnostics(log_text, tex_path):
+def analyze_compile_diagnostics(log_text, tex_path, p_dir=None, current_engine="tectonic"):
     """Analyze compiler log for subtle layout/font degradations and provide smart quick-fix actions."""
     diagnostics = []
-    if not log_text:
-        return diagnostics
-
     tex_content = ""
     if os.path.exists(tex_path):
         try:
@@ -138,22 +146,72 @@ def analyze_compile_diagnostics(log_text, tex_path):
         except Exception:
             pass
 
-    # 1. Font fallback detection (e.g. Font shape `TU/ptm/m/n' undefined using `TU/lmr/m/n' instead)
-    font_fallback_match = re.search(r"Font shape `TU/([a-zA-Z0-9_-]+)/[^']*' undefined\s*\(Font\)\s*using `TU/lmr/", log_text)
-    if font_fallback_match:
-        missing_font = font_fallback_match.group(1)
-        font_name_hint = "Times Roman" if missing_font == "ptm" else ("Helvetica" if missing_font == "phv" else ("Palatino" if missing_font == "ppl" else missing_font))
-        if "fontenc" not in tex_content:
-            diagnostics.append({
-                "id": "font_fallback_t1",
-                "type": "warning",
-                "icon": "📐",
-                "title": f"排版智能建议：检测到正文字体（{font_name_hint}）被降级为宽体",
-                "description": f"当前模板使用了传统的 8 位字体定义（{missing_font}），在现代 Unicode 引擎中被自动保底降级为 Latin Modern 宽体，导致每行容纳字数变少、排版偏宽（可能比 Overleaf 多出页数）。建议引入 [T1]{{fontenc}} 锁定官方标准紧凑印刷体，与 Overleaf 1:1 对齐。",
-                "action": "insert_package",
-                "package_code": "\\usepackage[T1]{fontenc}",
-                "action_label": "一键对齐 Overleaf (添加 [T1]{fontenc})"
-            })
+    if log_text:
+        # 1. Font fallback detection (e.g. Font shape `TU/ptm/m/n' undefined using `TU/lmr/m/n' instead)
+        font_fallback_match = re.search(r"Font shape `TU/([a-zA-Z0-9_-]+)/[^']*' undefined\s*\(Font\)\s*using `TU/lmr/", log_text)
+        if font_fallback_match and current_engine == "tectonic":
+            missing_font = font_fallback_match.group(1)
+            font_name_hint = "Times Roman" if missing_font == "ptm" else ("Helvetica" if missing_font == "phv" else ("Palatino" if missing_font == "ppl" else missing_font))
+            if "fontenc" not in tex_content:
+                diagnostics.append({
+                    "id": "font_fallback_t1",
+                    "type": "warning",
+                    "icon": "📐",
+                    "title": f"排版智能建议：检测到正文字体（{font_name_hint}）被降级为宽体",
+                    "description": f"当前模板使用了传统的 8 位字体定义（{missing_font}），在现代 Unicode 引擎中被自动保底降级为 Latin Modern 宽体，导致每行容纳字数变少、排版偏宽（可能比 Overleaf 多出页数）。建议引入 [T1]{{fontenc}} 锁定官方标准紧凑印刷体，与 Overleaf 1:1 对齐。",
+                    "action": "insert_package",
+                    "package_code": "\\usepackage[T1]{fontenc}",
+                    "action_label": "一键对齐 Overleaf (添加 [T1]{fontenc})"
+                })
+
+        # 2. Catch silent template / font fallbacks so missing fonts never go unnoticed
+        if not diagnostics:
+            silent_font_issues = []
+            if "Stix and Charis fonts are not available" in log_text or "Hence CMR fonts are used" in log_text:
+                silent_font_issues.append("模板要求的 STIX / Charis 字体未找到，已静默降级为 CMR 默认字体")
+
+            fontspec_missing = re.findall(r'(?:Font|The font)\s+"([^"]+)"\s+(?:cannot be found|not found)', log_text)
+            if fontspec_missing:
+                uniq_fonts = ", ".join(dict.fromkeys(fontspec_missing[:3]))
+                silent_font_issues.append(f"未找到字体 `{uniq_fonts}`")
+
+            undef_shapes = re.findall(r"Font shape `([^']+)' undefined[\s\S]{0,120}?using `([^']+)' instead", log_text)
+            if undef_shapes:
+                pairs = []
+                for req_f, sub_f in undef_shapes:
+                    # Skip common harmless TU/lmr when font_fallback_t1 didn't trigger, or report genuine shape mismatches
+                    pair_str = f"{req_f} -> {sub_f}"
+                    if pair_str not in pairs:
+                        pairs.append(pair_str)
+                    if len(pairs) >= 2:
+                        break
+                if pairs:
+                    silent_font_issues.append("字体字形替换（" + "；".join(pairs) + "）")
+            elif "Some font shapes were not available, defaults substituted" in log_text:
+                silent_font_issues.append("部分字体字形不可用，已替换为系统默认字体")
+
+            if silent_font_issues:
+                diagnostics.append({
+                    "id": "font_silent_fallback",
+                    "type": "warning",
+                    "icon": "⚠️",
+                    "title": "字体缺失/静默降级提醒（可能导致版面或页数变化）",
+                    "description": "；".join(silent_font_issues) + "。编译虽已通过，但字体已被替代；建议检查底部日志、在设置中心查看已装字体，或将缺失字体放入项目 fonts/ 目录。",
+                    "action": "open_font_settings",
+                    "action_label": "🔤 打开字体设置",
+                    "ignore_label": "已知晓"
+                })
+
+    # 2. pdfLaTeX engine auto-detection (code/template/log hints)
+    pdflatex_diag = detect_pdflatex_need(
+        p_dir or (os.path.dirname(tex_path) if tex_path else None),
+        tex_path,
+        tex_content=tex_content,
+        log_text=log_text or "",
+        current_engine=current_engine,
+    )
+    if pdflatex_diag:
+        diagnostics.append(pdflatex_diag)
 
     return diagnostics
 
@@ -415,6 +473,29 @@ def set_root_document(project_id):
         
     return jsonify({"success": True, "root_document": root_doc})
 
+def _is_safe_single_name(name):
+    if not name or name in (".", "..", ".history", "meta.json", "build"):
+        return False
+    if "/" in name or "\\" in name or re.search(r'[\\/*?:"<>|]', name):
+        return False
+    return True
+
+
+def _resolve_unique_dest_path(dest_dir, name):
+    """Return a non-colliding path in dest_dir by appending ' (N)' before extension."""
+    candidate = os.path.abspath(os.path.join(dest_dir, name))
+    if not os.path.exists(candidate):
+        return candidate
+    stem, ext = os.path.splitext(name)
+    idx = 1
+    while True:
+        alt_name = f"{stem} ({idx}){ext}"
+        alt_path = os.path.abspath(os.path.join(dest_dir, alt_name))
+        if not os.path.exists(alt_path):
+            return alt_path
+        idx += 1
+
+
 @app.route("/api/projects/<project_id>/upload_file", methods=["POST"])
 def upload_project_file(project_id):
     p_dir = os.path.join(PROJECTS_DIR, project_id)
@@ -425,6 +506,17 @@ def upload_project_file(project_id):
     dest_dir = os.path.abspath(os.path.join(p_dir, target_dir))
     if not is_safe_subpath(p_dir, dest_dir):
         return jsonify({"error": "非法目录路径"}), 400
+
+    conflict_mode = (request.form.get("conflict_mode") or "overwrite").strip().lower()
+    rename_map = {}
+    rename_map_raw = request.form.get("rename_map", "").strip()
+    if rename_map_raw:
+        try:
+            parsed_map = json.loads(rename_map_raw)
+            if isinstance(parsed_map, dict):
+                rename_map = parsed_map
+        except Exception:
+            pass
         
     os.makedirs(dest_dir, exist_ok=True)
     uploaded_files = request.files.getlist("files")
@@ -432,10 +524,31 @@ def upload_project_file(project_id):
     
     for f in uploaded_files:
         if f.filename:
-            safe_name = os.path.basename(f.filename)
-            save_path = os.path.join(dest_dir, safe_name)
+            orig_name = os.path.basename(f.filename)
+            custom_name = rename_map.get(orig_name)
+            if isinstance(custom_name, str) and custom_name.strip():
+                candidate_name = os.path.basename(custom_name.strip())
+                if not _is_safe_single_name(candidate_name):
+                    return jsonify({"error": f"非法文件名: {candidate_name}"}), 400
+            else:
+                candidate_name = orig_name
+            if not _is_safe_single_name(candidate_name):
+                return jsonify({"error": f"非法文件名: {candidate_name}"}), 400
+
+            save_path = os.path.abspath(os.path.join(dest_dir, candidate_name))
+            if not is_safe_subpath(p_dir, save_path):
+                return jsonify({"error": "非法目标文件路径"}), 400
+
+            if os.path.isdir(save_path):
+                if conflict_mode == "rename":
+                    save_path = _resolve_unique_dest_path(dest_dir, candidate_name)
+                else:
+                    return jsonify({"error": f"目标位置存在同名文件夹「{candidate_name}」，无法直接覆盖"}), 400
+            elif os.path.exists(save_path) and conflict_mode == "rename":
+                save_path = _resolve_unique_dest_path(dest_dir, candidate_name)
+
             f.save(save_path)
-            saved_names.append(safe_name)
+            saved_names.append(os.path.basename(save_path))
             
     return jsonify({"success": True, "uploaded": saved_names})
 
@@ -541,6 +654,120 @@ def rename_project_file(project_id):
             pass
             
     return jsonify({"success": True, "old_path": old_rel, "new_path": new_rel})
+
+
+@app.route("/api/projects/<project_id>/move_file", methods=["POST"])
+def move_project_file(project_id):
+    p_dir = os.path.join(PROJECTS_DIR, project_id)
+    if not os.path.exists(p_dir):
+        return jsonify({"success": False, "error": "项目不存在"}), 404
+
+    data = request.json or {}
+    source_rel = (data.get("source_path") or "").strip().replace("\\", "/").strip("/")
+    target_dir_rel = (data.get("target_dir") or "").strip().replace("\\", "/").strip("/")
+    conflict_action = (data.get("conflict_action") or "").strip().lower()
+    requested_new_name = (data.get("new_name") or "").strip()
+
+    if not source_rel:
+        return jsonify({"success": False, "error": "源路径不能为空"}), 400
+
+    protected = (".history", "meta.json", "build")
+    if source_rel in protected or source_rel.startswith(".history/") or source_rel.startswith("build/"):
+        return jsonify({"success": False, "error": "禁止移动系统关键文件或目录"}), 400
+    if target_dir_rel in protected or target_dir_rel.startswith(".history/") or target_dir_rel.startswith("build/"):
+        return jsonify({"success": False, "error": "禁止移动到系统内部目录"}), 400
+
+    p_abs = os.path.abspath(p_dir)
+    src_abs = os.path.abspath(os.path.join(p_abs, source_rel))
+    if not is_safe_subpath(p_abs, src_abs) or src_abs == p_abs or not os.path.exists(src_abs):
+        return jsonify({"success": False, "error": "源文件或目录不存在"}), 404
+
+    dst_dir_abs = os.path.abspath(os.path.join(p_abs, target_dir_rel)) if target_dir_rel else p_abs
+    if not is_safe_subpath(p_abs, dst_dir_abs) or not os.path.isdir(dst_dir_abs):
+        return jsonify({"success": False, "error": "目标文件夹不存在"}), 400
+
+    src_was_dir = os.path.isdir(src_abs)
+    if src_was_dir and (target_dir_rel == source_rel or target_dir_rel.startswith(source_rel + "/")):
+        return jsonify({"success": False, "error": "不能将文件夹移动到自身或子目录中"}), 400
+
+    item_name = os.path.basename(src_abs)
+    if conflict_action == "rename" and requested_new_name:
+        if not _is_safe_single_name(requested_new_name):
+            return jsonify({"success": False, "error": "新名称包含非法字符或为系统保留名"}), 400
+        item_name = requested_new_name
+
+    dst_abs = os.path.abspath(os.path.join(dst_dir_abs, item_name))
+    if not is_safe_subpath(p_abs, dst_abs):
+        return jsonify({"success": False, "error": "非法目标路径"}), 400
+
+    if os.path.normcase(src_abs) == os.path.normcase(dst_abs):
+        return jsonify({"success": True, "old_path": source_rel, "new_path": source_rel, "is_dir": src_was_dir, "unchanged": True})
+
+    overwritten = False
+    if os.path.exists(dst_abs):
+        target_is_dir = os.path.isdir(dst_abs)
+        if not conflict_action:
+            return jsonify({
+                "success": False,
+                "conflict": True,
+                "error": f"目标目录中已存在同名项: {item_name}",
+                "item_name": item_name,
+                "source_is_dir": src_was_dir,
+                "target_is_dir": target_is_dir,
+            }), 409
+        if conflict_action == "rename":
+            if requested_new_name:
+                return jsonify({
+                    "success": False,
+                    "conflict": True,
+                    "error": f"新名称「{item_name}」也已存在，请换一个名称",
+                    "item_name": item_name,
+                    "source_is_dir": src_was_dir,
+                    "target_is_dir": target_is_dir,
+                }), 409
+            dst_abs = _resolve_unique_dest_path(dst_dir_abs, item_name)
+        elif conflict_action == "overwrite":
+            if src_was_dir or target_is_dir:
+                return jsonify({"success": False, "error": "同名文件夹暂不支持直接覆盖，请选择重命名"}), 400
+            try:
+                os.remove(dst_abs)
+                overwritten = True
+            except Exception as e:
+                return jsonify({"success": False, "error": f"覆盖目标文件失败: {str(e)}"}), 500
+        else:
+            return jsonify({"success": False, "error": f"不支持的冲突处理方式: {conflict_action}"}), 400
+
+    try:
+        shutil.move(src_abs, dst_abs)
+    except Exception as e:
+        return jsonify({"success": False, "error": f"移动失败: {str(e)}"}), 500
+
+    new_rel = os.path.relpath(dst_abs, p_abs).replace("\\", "/")
+
+    meta_file = os.path.join(p_abs, "meta.json")
+    if os.path.exists(meta_file):
+        try:
+            with open(meta_file, "r", encoding="utf-8") as mf:
+                meta = json.load(mf)
+            changed_meta = False
+            for field in ("root_document", "last_compiled_doc"):
+                val = meta.get(field)
+                if not val:
+                    continue
+                if val == source_rel:
+                    meta[field] = new_rel
+                    changed_meta = True
+                elif src_was_dir and val.startswith(source_rel + "/"):
+                    meta[field] = new_rel + val[len(source_rel):]
+                    changed_meta = True
+            if changed_meta or True:
+                meta["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                with open(meta_file, "w", encoding="utf-8") as mf:
+                    json.dump(meta, mf, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    return jsonify({"success": True, "old_path": source_rel, "new_path": new_rel, "is_dir": src_was_dir, "overwritten": overwritten})
 
 @app.route("/api/projects/<project_id>/open_folder", methods=["POST"])
 def open_project_folder(project_id):
@@ -914,7 +1141,18 @@ def get_content(project_id):
                 content = f.read()
         except Exception:
             return jsonify({"error": "二进制或非文本文件无法直接在此编辑"}), 400
-    return jsonify({"content": content, "path": rel_path})
+    active_engine = get_effective_engine(p_dir)
+    engine_diagnostic = None
+    if rel_path.lower().endswith(".tex"):
+        engine_diagnostic = detect_pdflatex_need(
+            p_dir, file_path, tex_content=content, current_engine=active_engine
+        )
+    return jsonify({
+        "content": content,
+        "path": rel_path,
+        "active_engine": active_engine,
+        "engine_diagnostic": engine_diagnostic,
+    })
 
 @app.route("/api/projects/<project_id>/content", methods=["POST"])
 def save_content(project_id):
@@ -975,6 +1213,41 @@ def save_content(project_id):
             pass
     return jsonify({"success": True, "saved_at": time.strftime("%H:%M:%S")})
 
+def _run_latex_compile(p_dir, tex_path, build_dir, active_engine="tectonic"):
+    """Run the selected LaTeX compiler cleanly on tex_path and return (rc, out_tail, full_log, elapsed)."""
+    env = os.environ.copy()
+    env["TECTONIC_CACHE_DIR"] = CACHE_DIR
+    cleanup_legacy_font_pollution(p_dir)
+    ensure_global_ctex_font_shim()
+    try:
+        preprocess_project_eps(p_dir)
+    except Exception as epse:
+        print("[WARN] EPS preprocessing error on compile:", epse)
+
+    start_time = time.time()
+    creation_flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    if active_engine == "pdflatex":
+        rc, out_tail, full_log = compile_with_pdflatex(p_dir, tex_path, build_dir, timeout=180)
+    else:
+        cmd = [TECTONIC_EXE, "-Z", f"search-path={FANDOL_DIR}", "--synctex", "--print", "-o", build_dir, tex_path]
+        res = subprocess.run(
+            cmd,
+            env=env,
+            cwd=p_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            creationflags=creation_flags
+        )
+        rc = res.returncode
+        out_tail = res.stderr or res.stdout or ""
+        full_log = (res.stdout or "") + "\n" + (res.stderr or "")
+    elapsed = round(time.time() - start_time, 2)
+    return rc, out_tail, full_log, elapsed
+
+
 @app.route("/api/projects/<project_id>/compile", methods=["POST"])
 def compile_project(project_id):
     p_dir = os.path.join(PROJECTS_DIR, project_id)
@@ -1023,33 +1296,16 @@ def compile_project(project_id):
     if not os.path.exists(tex_path):
         return jsonify({"success": False, "error": f"主编译文档不存在: {compile_doc}"}), 400
 
-    env = os.environ.copy()
-    env["TECTONIC_CACHE_DIR"] = CACHE_DIR
+    active_engine = get_effective_engine(p_dir)
+    req_engine = (data.get("engine") or "").strip()
+    if req_engine in ("tectonic", "pdflatex"):
+        ok_eng, _ = set_active_engine(req_engine, project_dir=p_dir)
+        if ok_eng:
+            active_engine = req_engine
 
-    cleanup_legacy_font_pollution(p_dir)
-    ensure_global_ctex_font_shim()
     try:
-        preprocess_project_eps(p_dir)
-    except Exception as epse:
-        print("[WARN] EPS preprocessing error on compile:", epse)
+        rc, out_tail, full_log, elapsed = _run_latex_compile(p_dir, tex_path, build_dir, active_engine)
 
-    start_time = time.time()
-    cmd = [TECTONIC_EXE, "-Z", f"search-path={FANDOL_DIR}", "--synctex", "--print", "-o", build_dir, tex_path]
-    creation_flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    
-    try:
-        res = subprocess.run(
-            cmd,
-            env=env,
-            cwd=p_dir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-            creationflags=creation_flags
-        )
-        elapsed = round(time.time() - start_time, 2)
         doc_stem = os.path.splitext(os.path.basename(compile_doc))[0]
         pdf_path = os.path.join(build_dir, f"{doc_stem}.pdf")
         if not os.path.exists(pdf_path):
@@ -1058,7 +1314,7 @@ def compile_project(project_id):
                 candidates.sort(key=lambda x: os.path.getmtime(x), reverse=True)
                 pdf_path = candidates[0]
         
-        if res.returncode == 0 and os.path.exists(pdf_path):
+        if rc == 0 and os.path.exists(pdf_path):
             meta_file = os.path.join(p_dir, "meta.json")
             if os.path.exists(meta_file):
                 try:
@@ -1066,6 +1322,7 @@ def compile_project(project_id):
                         meta = json.load(mf)
                     meta["has_pdf"] = True
                     meta["last_compiled_doc"] = compile_doc
+                    meta["engine"] = active_engine
                     meta["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                     with open(meta_file, "w", encoding="utf-8") as mf:
                         json.dump(meta, mf, ensure_ascii=False, indent=2)
@@ -1077,27 +1334,27 @@ def compile_project(project_id):
             except Exception as se:
                 print("[WARN] Error creating compile snapshot:", se)
 
-            full_log = (res.stdout or "") + "\n" + (res.stderr or "")
-            diagnostics = analyze_compile_diagnostics(full_log, tex_path)
+            diagnostics = analyze_compile_diagnostics(full_log, tex_path, p_dir=p_dir, current_engine=active_engine)
 
             return jsonify({
                 "success": True,
                 "duration": elapsed,
+                "engine": active_engine,
                 "compiled_doc": compile_doc,
                 "pdf_url": f"/api/projects/{project_id}/pdf?doc={urllib.parse.quote(compile_doc)}&t={int(time.time() * 1000)}",
-                "log": res.stdout or "编译成功",
+                "log": full_log or "编译成功",
                 "diagnostics": diagnostics
             })
         else:
-            errors = parse_tectonic_errors(res.stderr or res.stdout)
-            full_log = (res.stdout or "") + "\n" + (res.stderr or "")
-            diagnostics = analyze_compile_diagnostics(full_log, tex_path)
+            errors = parse_pdflatex_errors(full_log) if active_engine == "pdflatex" else parse_tectonic_errors(out_tail)
+            diagnostics = analyze_compile_diagnostics(full_log, tex_path, p_dir=p_dir, current_engine=active_engine)
             return jsonify({
                 "success": False,
                 "duration": elapsed,
+                "engine": active_engine,
                 "compiled_doc": compile_doc,
                 "errors": errors,
-                "log": res.stderr or res.stdout,
+                "log": full_log or out_tail,
                 "diagnostics": diagnostics
             })
     except subprocess.TimeoutExpired:
@@ -1277,6 +1534,74 @@ def get_project_labels(project_id):
                     print(f"[WARN] Error reading tex file {tex_path}: {e}")
                     
     return jsonify({"success": True, "labels": labels})
+
+@app.route("/api/projects/<project_id>/commands", methods=["GET"])
+def get_project_commands(project_id):
+    p_dir = os.path.join(PROJECTS_DIR, project_id)
+    if not os.path.exists(p_dir):
+        return jsonify({"success": False, "commands": []}), 404
+
+    cmd_map = {}
+    cmd_re = re.compile(r'\\(?:newcommand|renewcommand|providecommand)\*?\{\\([a-zA-Z]+)\}(?:\[(\d+)\])?')
+    xparse_re = re.compile(r'\\(?:New|Renew|Provide)DocumentCommand\{\\([a-zA-Z]+)\}\{([^}]*)\}')
+    op_re = re.compile(r'\\DeclareMathOperator\*?\{\\([a-zA-Z]+)\}')
+    def_re = re.compile(r'(?:^|[^a-zA-Z\\])\\(?:def|gdef|edef|xdef)\\([a-zA-Z]{2,})((?:#\d)*)')
+    alias_re = re.compile(r'\\(?:let|cs_gset_eq:NN|cs_set_eq:NN)\s*\\([a-zA-Z]{2,})\s*=?\s*\\([a-zA-Z]+)')
+
+    def upsert_cmd(name, nargs, source_file, kind):
+        if not name or len(name) < 2:
+            return
+        nargs = max(0, min(3, int(nargs or 0)))
+        prev = cmd_map.get(name)
+        # Prefer .tex definitions over .sty/.cls and non-zero arg definitions
+        rank = 2 if source_file.lower().endswith(".tex") else 1
+        if prev is None or (rank, nargs) > (prev["_rank"], prev["nargs"]):
+            cmd_map[name] = {
+                "name": name,
+                "nargs": nargs,
+                "source": source_file,
+                "kind": kind,
+                "_rank": rank,
+            }
+
+    for root, dirs, files in os.walk(p_dir):
+        dirs[:] = [d for d in dirs if d not in ("build", ".history", "__pycache__")]
+        for file in files:
+            low = file.lower()
+            if not (low.endswith(".tex") or low.endswith(".sty") or low.endswith(".cls")):
+                continue
+            full_path = os.path.join(root, file)
+            rel_file = os.path.relpath(full_path, p_dir).replace("\\", "/")
+            try:
+                with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
+                    for raw_line in f:
+                        code_part = re.sub(r'(?<!\\)%.*', '', raw_line)
+                        if not code_part.strip():
+                            continue
+                        for m in cmd_re.finditer(code_part):
+                            upsert_cmd(m.group(1), int(m.group(2)) if m.group(2) else 0, rel_file, "newcommand")
+                        for m in xparse_re.finditer(code_part):
+                            spec = m.group(2) or ""
+                            n_mandatory = spec.count("m") + spec.count("v")
+                            upsert_cmd(m.group(1), n_mandatory, rel_file, "newcommand")
+                        for m in op_re.finditer(code_part):
+                            upsert_cmd(m.group(1), 0, rel_file, "math_op")
+                        for m in def_re.finditer(code_part):
+                            params = m.group(2) or ""
+                            n = len(re.findall(r'#\d', params))
+                            upsert_cmd(m.group(1), n, rel_file, "def")
+                        for m in alias_re.finditer(code_part):
+                            target = (m.group(2) or "").lower()
+                            n = 1 if (target.endswith("ref") or target.startswith("cite")) else 0
+                            upsert_cmd(m.group(1), n, rel_file, "alias")
+            except Exception as e:
+                print(f"[WARN] Error scanning commands in {full_path}: {e}")
+
+    commands = [
+        {"name": v["name"], "nargs": v["nargs"], "source": v["source"], "kind": v["kind"]}
+        for v in cmd_map.values()
+    ]
+    return jsonify({"success": True, "commands": commands})
 
 # --- Local History & Snapshot Manager ---
 def get_project_history_dir(project_id):
@@ -1630,10 +1955,209 @@ def clean_project_history(project_id):
         "remaining_count": remaining
     })
 
+def _read_revision_source(project_id, p_dir, source_id, rel_path, current_content=None):
+    """Load LaTeX content from either current project ('__current__') or a history snapshot."""
+    clean_rel = (rel_path or "").strip().lstrip("/\\").replace("\\", "/")
+    if not clean_rel.lower().endswith(".tex"):
+        return None, "请选择 .tex 文档进行大修对比"
+
+    if source_id == "__current__":
+        if isinstance(current_content, str) and current_content.strip():
+            return current_content, None
+        cur_file = os.path.abspath(os.path.join(p_dir, clean_rel))
+        if not is_safe_subpath(p_dir, cur_file) or not os.path.exists(cur_file):
+            return None, f"当前项目中未找到文件 {clean_rel}"
+        with open(cur_file, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read(), None
+
+    h_dir = get_project_history_dir(project_id)
+    snap_dir = os.path.abspath(os.path.join(h_dir, source_id))
+    if not is_safe_subpath(h_dir, snap_dir) or not os.path.exists(snap_dir):
+        return None, f"历史快照 {source_id} 不存在"
+    snap_file = os.path.abspath(os.path.join(snap_dir, clean_rel))
+    if not is_safe_subpath(snap_dir, snap_file) or not os.path.exists(snap_file):
+        return None, f"快照 {source_id} 中不包含文件 {clean_rel}"
+    with open(snap_file, "r", encoding="utf-8", errors="ignore") as f:
+        return f.read(), None
+
+
+@app.route("/api/system/pick_directory", methods=["POST"])
+def pick_system_directory():
+    """Open native OS folder picker dialog and return selected path."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        chosen = filedialog.askdirectory(title="选择标注版 LaTeX (.tex) 保存目录")
+        root.destroy()
+        if not chosen:
+            return jsonify({"success": False, "cancelled": True})
+        return jsonify({"success": True, "path": os.path.normpath(chosen)})
+    except Exception as e:
+        return jsonify({"success": False, "error": f"打开目录选择器失败，请手动输入路径 ({e})"}), 500
+
+
+@app.route("/api/projects/<project_id>/revision/generate_diff", methods=["POST"])
+def generate_revision_diff_route(project_id):
+    p_dir = os.path.join(PROJECTS_DIR, project_id)
+    if not os.path.exists(p_dir):
+        return jsonify({"success": False, "error": "项目不存在"}), 404
+
+    data = request.get_json(silent=True) or {}
+    root_doc = get_project_root_document(project_id)
+
+    # Support flexible source + file picking (and legacy single-path params)
+    fallback_path = (data.get("path") or root_doc).strip().lstrip("/\\").replace("\\", "/")
+    old_source = (data.get("old_source") or data.get("old_snapshot_id") or "").strip()
+    new_source = (data.get("new_source") or data.get("new_snapshot_id") or "__current__").strip()
+    old_path = (data.get("old_path") or fallback_path).strip().lstrip("/\\").replace("\\", "/")
+    new_path = (data.get("new_path") or fallback_path).strip().lstrip("/\\").replace("\\", "/")
+
+    if not old_source:
+        return jsonify({"success": False, "error": "请选择「原版」来源（当前项目文件或历史快照）"}), 400
+    if old_source == new_source and old_path == new_path:
+        return jsonify({"success": False, "error": "「原版」与「修改版」指向了同一个版本与文件，请至少切换一侧来源或文件"}), 400
+
+    old_tex, err_old = _read_revision_source(project_id, p_dir, old_source, old_path, data.get("old_current_content"))
+    if err_old:
+        return jsonify({"success": False, "error": f"读取原版失败：{err_old}"}), 404
+
+    new_tex, err_new = _read_revision_source(project_id, p_dir, new_source, new_path, data.get("current_content"))
+    if err_new:
+        return jsonify({"success": False, "error": f"读取修改版失败：{err_new}"}), 404
+
+    add_color = (data.get("add_color") or "").strip().lower()
+    del_style = (data.get("del_style") or "").strip().lower()
+    del_color = (data.get("del_color") or "").strip().lower()
+    legacy_mode = (data.get("mode") or "").strip() or None
+    strip_manual = bool(data.get("strip_manual_markup", True))
+
+    marked_tex, stats = generate_marked_latex(
+        old_tex,
+        new_tex,
+        add_color=add_color or "red",
+        del_style=del_style or "none",
+        del_color=del_color or "red",
+        strip_manual_markup=strip_manual,
+        mode=legacy_mode if not add_color else None,
+    )
+
+    save_mode = (data.get("save_mode") or "project_separate").strip()
+    base_no_ext, ext = os.path.splitext(new_path)
+    marked_rel = f"{base_no_ext}{ext}" if base_no_ext.endswith("_marked") else f"{base_no_ext}_marked{ext}"
+
+    if save_mode == "project_overwrite":
+        # Auto-create safety backup snapshot before overwriting current file as latest version
+        try:
+            create_project_snapshot(project_id, comment=f"覆盖写入标注版前自动备份 ({new_path})", starred=False)
+        except Exception as se:
+            print("[WARN] Auto backup before revision overwrite failed:", se)
+        out_abs = os.path.abspath(os.path.join(p_dir, new_path))
+        if not is_safe_subpath(p_dir, out_abs):
+            return jsonify({"success": False, "error": "目标写入路径不合法"}), 400
+        os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+        with open(out_abs, "w", encoding="utf-8") as f:
+            f.write(marked_tex)
+        return jsonify({
+            "success": True,
+            "save_mode": save_mode,
+            "marked_path": new_path,
+            "saved_full_path": out_abs,
+            "stats": stats,
+            "message": f"已覆盖写入 {new_path}（已自动备份覆盖前版本）"
+        })
+
+    if save_mode == "custom_dir":
+        custom_dir = (data.get("custom_dir") or "").strip()
+        if not custom_dir:
+            return jsonify({"success": False, "error": "请先选择或输入「指定保存目录」"}), 400
+        custom_dir_abs = os.path.abspath(custom_dir)
+        os.makedirs(custom_dir_abs, exist_ok=True)
+        out_filename = os.path.basename(marked_rel)
+        out_abs = os.path.join(custom_dir_abs, out_filename)
+        with open(out_abs, "w", encoding="utf-8") as f:
+            f.write(marked_tex)
+
+        # Also compile a PDF in the project's default build/ directory using a temp .tex so figures/.bib resolve cleanly
+        build_dir = os.path.join(p_dir, "build")
+        os.makedirs(build_dir, exist_ok=True)
+        temp_stem = f"{os.path.splitext(os.path.basename(new_path))[0]}_marked"
+        temp_tex_rel = f"_tmp_rev_{int(time.time() * 1000)}_{temp_stem}.tex"
+        temp_tex_abs = os.path.join(p_dir, temp_tex_rel)
+        pdf_url = None
+        compile_success = False
+        compile_err = None
+        try:
+            with open(temp_tex_abs, "w", encoding="utf-8") as tf:
+                tf.write(marked_tex)
+            active_engine = get_effective_engine(p_dir)
+            rc, out_tail, full_log, elapsed = _run_latex_compile(p_dir, temp_tex_abs, build_dir, active_engine)
+            tmp_stem_no_ext = os.path.splitext(temp_tex_rel)[0]
+            built_pdf = os.path.join(build_dir, f"{tmp_stem_no_ext}.pdf")
+            target_pdf_name = f"{temp_stem}.pdf"
+            target_pdf_abs = os.path.join(build_dir, target_pdf_name)
+            if rc == 0 and os.path.exists(built_pdf):
+                shutil.move(built_pdf, target_pdf_abs)
+                built_syn = os.path.join(build_dir, f"{tmp_stem_no_ext}.synctex.gz")
+                if os.path.exists(built_syn):
+                    try:
+                        os.remove(built_syn)
+                    except OSError:
+                        pass
+                compile_success = True
+                pdf_url = f"/api/projects/{project_id}/pdf?doc={urllib.parse.quote(marked_rel)}&t={int(time.time() * 1000)}"
+            else:
+                compile_err = out_tail[-400:] if out_tail else "编译失败"
+        finally:
+            if os.path.exists(temp_tex_abs):
+                try:
+                    os.remove(temp_tex_abs)
+                except OSError:
+                    pass
+
+        return jsonify({
+            "success": True,
+            "save_mode": save_mode,
+            "marked_path": None,
+            "saved_full_path": out_abs,
+            "pdf_url": pdf_url,
+            "compile_success": compile_success,
+            "compile_error": compile_err,
+            "stats": stats,
+            "message": f"标注源码已保存至 {out_abs}"
+        })
+
+    # Default: "project_separate"
+    out_abs = os.path.abspath(os.path.join(p_dir, marked_rel))
+    if not is_safe_subpath(p_dir, out_abs):
+        return jsonify({"success": False, "error": "输出路径不合法"}), 400
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+    with open(out_abs, "w", encoding="utf-8") as f:
+        f.write(marked_tex)
+
+    return jsonify({
+        "success": True,
+        "save_mode": "project_separate",
+        "marked_path": marked_rel,
+        "saved_full_path": out_abs,
+        "stats": stats,
+        "message": f"已生成标准 LaTeX 标注版 {marked_rel}（100% 兼容 Overleaf）"
+    })
+
 @app.route("/api/system/info", methods=["GET"])
 def system_info():
     cache_size_bytes = 0
     include_size = request.args.get("include_size", "0") == "1"
+    project_id = request.args.get("project_id", "").strip()
+    p_dir = os.path.join(PROJECTS_DIR, project_id) if project_id else None
+    if p_dir and not os.path.exists(p_dir):
+        p_dir = None
+
     if include_size and os.path.exists(CACHE_DIR):
         for root, dirs, files in os.walk(CACHE_DIR):
             for f in files:
@@ -1643,8 +2167,69 @@ def system_info():
         "cache_dir": CACHE_DIR,
         "cache_size_mb": round(cache_size_bytes / 1024 / 1024, 2) if include_size else None,
         "projects_dir": PROJECTS_DIR,
-        "tectonic_path": TECTONIC_EXE
+        "tectonic_path": TECTONIC_EXE,
+        "engine_info": get_engine_overview(project_dir=p_dir, include_size=include_size)
     })
+
+@app.route("/api/system/engine/status", methods=["GET"])
+def system_engine_status():
+    include_size = request.args.get("include_size", "0") == "1"
+    project_id = request.args.get("project_id", "").strip()
+    p_dir = os.path.join(PROJECTS_DIR, project_id) if project_id else None
+    if p_dir and not os.path.exists(p_dir):
+        p_dir = None
+    return jsonify({"success": True, **get_engine_overview(project_dir=p_dir, include_size=include_size)})
+
+@app.route("/api/system/engine/select", methods=["POST"])
+def system_engine_select():
+    data = request.get_json(silent=True) or {}
+    engine = (data.get("engine") or "").strip()
+    project_id = (data.get("project_id") or "").strip()
+    p_dir = os.path.join(PROJECTS_DIR, project_id) if project_id else None
+    if p_dir and not os.path.exists(p_dir):
+        p_dir = None
+    ok, msg = set_active_engine(engine, project_dir=p_dir)
+    if not ok:
+        return jsonify({"success": False, "error": msg}), 400
+    return jsonify({"success": True, "message": msg, **get_engine_overview(project_dir=p_dir, include_size=True)})
+
+@app.route("/api/system/engine/install_pdflatex", methods=["POST"])
+def system_engine_install_pdflatex():
+    data = request.get_json(silent=True) or {}
+    project_id = (data.get("project_id") or "").strip()
+    auto_switch = bool(data.get("auto_switch", True))
+    p_dir = os.path.join(PROJECTS_DIR, project_id) if project_id else None
+    if p_dir and not os.path.exists(p_dir):
+        p_dir = None
+    ok, msg = start_install_pdflatex(project_dir=p_dir, auto_switch=auto_switch)
+    if not ok:
+        return jsonify({"success": False, "error": msg, **get_engine_overview(project_dir=p_dir)}), 400
+    return jsonify({"success": True, "message": msg, **get_engine_overview(project_dir=p_dir)})
+
+@app.route("/api/system/engine/uninstall_pdflatex", methods=["POST"])
+def system_engine_uninstall_pdflatex():
+    data = request.get_json(silent=True) or {}
+    project_id = (data.get("project_id") or "").strip()
+    p_dir = os.path.join(PROJECTS_DIR, project_id) if project_id else None
+    if p_dir and not os.path.exists(p_dir):
+        p_dir = None
+    ok, msg, freed_mb = uninstall_pdflatex(projects_dir=PROJECTS_DIR)
+    if not ok:
+        return jsonify({"success": False, "error": msg, **get_engine_overview(project_dir=p_dir, include_size=True)}), 400
+    return jsonify({"success": True, "message": msg, "freed_mb": freed_mb, **get_engine_overview(project_dir=p_dir, include_size=True)})
+
+@app.route("/api/projects/<project_id>/check_engine", methods=["POST"])
+def project_check_engine(project_id):
+    p_dir = os.path.join(PROJECTS_DIR, project_id)
+    if not os.path.exists(p_dir):
+        return jsonify({"success": False}), 404
+    data = request.get_json(silent=True) or {}
+    content = data.get("content")
+    rel_path = (data.get("path") or get_project_root_document(project_id)).strip().lstrip("/\\")
+    tex_path = os.path.join(p_dir, rel_path)
+    active_engine = get_effective_engine(p_dir)
+    diag = detect_pdflatex_need(p_dir, tex_path, tex_content=content, current_engine=active_engine)
+    return jsonify({"success": True, "active_engine": active_engine, "diagnostic": diag})
 
 @app.route("/api/system/fonts", methods=["GET"])
 def get_system_fonts():
@@ -1805,7 +2390,7 @@ def launch_edge_app():
 if __name__ == "__main__":
     log_msg("[STARTUP] Python process starting __main__")
     ensure_initial_projects()
-    port = 5820
+    port = int(os.environ.get("PAPERLEAF_PORT", 5820))
 
     # If already running, launch window to existing server and exit
     import socket
@@ -1822,15 +2407,15 @@ if __name__ == "__main__":
     log_msg(f"[STARTUP] is_already_running={is_already_running}")
 
     if is_already_running:
-        launch_edge_app()
+        if os.environ.get("NO_EDGE") != "1":
+            launch_edge_app()
         log_msg("[STARTUP] Secondary process exiting cleanly after requesting window focus.")
         sys.exit(0)
 
     # Server starting fresh: clean any dead Edge orphans asynchronously so it never blocks Flask startup
-    threading.Thread(target=cleanup_zombie_edge, daemon=True).start()
-
-    # Launch Edge browser as soon as server socket is ready
-    threading.Thread(target=launch_edge_app, daemon=True).start()
+    if os.environ.get("NO_EDGE") != "1":
+        threading.Thread(target=cleanup_zombie_edge, daemon=True).start()
+        threading.Thread(target=launch_edge_app, daemon=True).start()
 
     log_msg(f"[STARTUP] Starting Flask app on port {port}")
     try:

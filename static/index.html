@@ -10,7 +10,7 @@
   <link rel="apple-touch-icon" href="/static/icon-192.png">
   <link rel="manifest" href="/static/manifest.json">
   <meta name="theme-color" content="#1e293b">
-  <link rel="stylesheet" href="/static/style.css?v=5.7">
+  <link rel="stylesheet" href="/static/style.css?v=5.30">
   <!-- Local Zero-Dependency CodeMirror with LaTeX Autocomplete & Code Folding -->
   <link rel="stylesheet" href="/static/vendor/codemirror/codemirror.min.css">
   <link rel="stylesheet" href="/static/vendor/codemirror/eclipse.min.css">
@@ -75,6 +75,10 @@
           <span class="status-dot"></span>
           <span class="status-text">就绪</span>
         </div>
+
+        <button id="engine-status-pill" class="engine-status-pill" title="当前编译引擎（点击可切换或安装 pdfLaTeX）">
+          <span id="engine-status-pill-text">⚡ Tectonic</span>
+        </button>
 
         <div class="divider-vertical"></div>
 
@@ -171,6 +175,7 @@
               </div>
               <input type="file" id="input-tree-upload" multiple class="hidden">
             </div>
+            <div id="filetree-drop-banner" class="filetree-drop-banner hidden"></div>
             <div id="file-tree-list" class="file-tree-list">
               <!-- Populated dynamically via JS -->
             </div>
@@ -185,9 +190,13 @@
           <div id="file-outline-container" class="file-outline-container">
             <div class="outline-header" id="outline-header-toggle">
               <span class="outline-title">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+                <svg class="outline-header-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="6 9 12 15 18 9"/></svg>
                 <span>File outline (章节大纲)</span>
               </span>
+              <div class="outline-actions">
+                <button id="btn-outline-expand-all" class="outline-action-btn" type="button" title="全部展开子章节">展开</button>
+                <button id="btn-outline-collapse-all" class="outline-action-btn" type="button" title="全部收起子章节">收起</button>
+              </div>
             </div>
             <div id="file-outline-list" class="file-outline-list">
               <!-- Populated dynamically via JS -->
@@ -229,8 +238,12 @@
         </div>
       </aside>
 
-      <!-- Drawer Resizer (Vertical Drag Handle) -->
-      <div id="drawer-resizer" class="resizer-handle vertical-handle" title="按住拖拽调节项目列表宽度"></div>
+      <!-- Drawer Resizer (Vertical Drag Handle with Overleaf-style Collapse Tab) -->
+      <div id="drawer-resizer" class="resizer-handle vertical-handle" title="按住拖拽调节项目列表宽度">
+        <button id="btn-toggle-drawer-collapse" class="split-collapse-btn drawer-collapse-btn" type="button" title="折叠左侧目录栏">
+          <svg width="10" height="14" viewBox="0 0 10 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 2.5L2.5 8l5 5.5"/></svg>
+        </button>
+      </div>
 
       <!-- 2. Editor Pane -->
       <main id="editor-pane" class="pane">
@@ -256,6 +269,15 @@
         <!-- Micro Formatting Toolbar -->
         <div id="editor-format-bar" class="editor-format-bar">
           <div class="fmt-group">
+            <button id="fmt-undo" class="fmt-btn" type="button" title="撤销 (Ctrl+Z)" disabled>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>
+            </button>
+            <button id="fmt-redo" class="fmt-btn" type="button" title="重做 / 恢复撤销 (Ctrl+Y / Ctrl+Shift+Z)" disabled>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/></svg>
+            </button>
+          </div>
+          <div class="fmt-divider"></div>
+          <div class="fmt-group">
             <button id="fmt-bold" class="fmt-btn" title="粗体 \textbf{...} (Ctrl+B)"><b>B</b></button>
             <button id="fmt-italic" class="fmt-btn" title="斜体 \textit{...} (Ctrl+I)"><i>I</i></button>
             <button id="fmt-underline" class="fmt-btn" title="下划线 \underline{...} (Ctrl+U)"><u>U</u></button>
@@ -263,8 +285,10 @@
           </div>
           <div class="fmt-divider"></div>
           <div class="fmt-group">
-            <button id="fmt-math" class="fmt-btn" title="行内数学公式 $...$ (Ctrl+Shift+M)">$x$</button>
-            <button id="fmt-equation" class="fmt-btn" title="单行数学方程环境 equation (Ctrl+Shift+E)">∑ eq</button>
+            <button id="fmt-math-menu-btn" class="fmt-btn fmt-btn-dropdown" type="button" title="插入数学符号、希腊字母与公式模板">
+              <span>∑ 数学公式</span>
+              <span class="fmt-caret">▾</span>
+            </button>
           </div>
           <div class="fmt-divider"></div>
           <div class="fmt-group">
@@ -276,11 +300,6 @@
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="10" y1="6" x2="21" y2="6"/><line x1="10" y1="12" x2="21" y2="12"/><line x1="10" y1="18" x2="21" y2="18"/><path d="M4 6h1v4"/><path d="M4 10h2"/></svg>
               <span>序号</span>
             </button>
-          </div>
-          <div class="fmt-divider"></div>
-          <div class="fmt-group">
-            <button id="fmt-quote" class="fmt-btn" title="LaTeX 学术双引号 ``...''">“ ”</button>
-            <button id="fmt-braces" class="fmt-btn" title="花括号包裹 {...}">{ }</button>
           </div>
         </div>
 
@@ -358,7 +377,7 @@
         </div>
       </main>
 
-      <!-- Center Split Resizer (Vertical Drag Handle with Overleaf-style SyncTeX Arrows) -->
+      <!-- Center Split Resizer (Vertical Drag Handle with Overleaf-style SyncTeX Arrows & PDF Collapse Tab) -->
       <div id="split-resizer" class="resizer-handle vertical-handle" title="按住拖拽调节代码与论文比例">
         <div class="split-synctex-nav" id="split-synctex-nav" title="双向同步跳转导航">
           <button id="btn-synctex-to-pdf" class="split-nav-btn btn-to-pdf" title="从代码光标/选区跳转至 PDF (➔)">
@@ -368,6 +387,9 @@
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
           </button>
         </div>
+        <button id="btn-toggle-pdf-collapse" class="split-collapse-btn" type="button" title="折叠右侧 PDF 预览 (进入纯代码模式)">
+          <svg width="10" height="14" viewBox="0 0 10 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 2.5L7.5 8l-5 5.5"/></svg>
+        </button>
       </div>
 
       <!-- 3. PDF Preview Pane (HTML5 PDF.js) -->
@@ -398,6 +420,7 @@
         </div>
         <div id="pdf-wrapper" class="pdf-wrapper">
           <div id="pdf-container" class="pdf-container"></div>
+          <button id="btn-pdf-jump-back" class="pdf-jump-back-btn hidden" title="返回跳转前的阅读位置">↩ 返回原位置</button>
           <div id="pdf-placeholder" class="pdf-placeholder">
             <div class="placeholder-icon">📄</div>
             <p>等待首次编译生成 PDF...</p>
@@ -503,8 +526,9 @@
           <h3>⚙️ 设置与字体中心</h3>
           <div class="modal-subnav-tabs">
             <button class="modal-subnav-btn active" id="btn-tab-fonts" data-target="settings-tab-fonts">🔤 字体管理与速查</button>
-            <button class="modal-subnav-btn" id="btn-tab-storage" data-target="settings-tab-storage">📁 本地存储与环境</button>
+            <button class="modal-subnav-btn" id="btn-tab-storage" data-target="settings-tab-storage">⚙️ 编译引擎与环境</button>
             <button class="modal-subnav-btn" id="btn-tab-history" data-target="settings-tab-history">🕒 历史快照与清理策略</button>
+            <button class="modal-subnav-btn" id="btn-tab-revision" data-target="settings-tab-revision">🖍️ 大修标注与对比</button>
           </div>
         </div>
         <button class="modal-close" id="btn-close-storage">✕</button>
@@ -649,8 +673,62 @@
           </div>
         </div>
 
-        <!-- Pane 2: Storage & Environment -->
+        <!-- Pane 2: Engine, Storage & Environment -->
         <div id="settings-tab-storage" class="settings-tab-pane hidden">
+          <!-- 0. Compiler Engine Management Card -->
+          <div class="font-section-card mb-sm">
+            <div class="font-section-header">
+              <span class="font-section-title">⚙️ 编译引擎管理与切换</span>
+              <span id="engine-active-badge" class="font-badge badge-success">当前引擎：Tectonic</span>
+            </div>
+
+            <div class="engine-cards-list">
+              <!-- Engine 1: Built-in Tectonic -->
+              <div id="engine-card-tectonic" class="engine-option-card active">
+                <div class="engine-option-info">
+                  <div class="engine-option-title">
+                    <span>⚡ Tectonic (XeTeX 内置默认)</span>
+                    <span id="tectonic-state-badge" class="font-badge badge-primary">使用中</span>
+                  </div>
+                  <div class="engine-option-desc">48 MB 单文件免安装 · 按需自动缓存宏包 · 原生完美支持中文 CTeX / Fandol 字体</div>
+                </div>
+                <div class="engine-option-actions">
+                  <button id="btn-select-tectonic" class="btn btn-xs btn-primary" disabled>✓ 当前使用中</button>
+                </div>
+              </div>
+
+              <!-- Engine 2: pdfLaTeX (Portable TinyTeX / System TeX) -->
+              <div id="engine-card-pdflatex" class="engine-option-card">
+                <div class="engine-option-info">
+                  <div class="engine-option-title">
+                    <span>📘 pdfLaTeX (Overleaf 默认对齐)</span>
+                    <span id="pdflatex-state-badge" class="font-badge badge-muted">未安装</span>
+                  </div>
+                  <div id="pdflatex-status-text" class="engine-option-desc">
+                    支持 microtype 字体微缩放与 pdftex 专属指令 · 1:1 复现 Overleaf 默认英文期刊/顶会页数（约 70 MB 便携版，可随时彻底卸载）
+                  </div>
+                  <div id="pdflatex-version-line" class="engine-version-meta hidden"></div>
+
+                  <!-- Progress bar during download/extraction -->
+                  <div id="pdflatex-install-progress" class="engine-progress-wrap hidden">
+                    <div class="engine-progress-top">
+                      <span id="pdflatex-progress-msg">正在准备安装...</span>
+                      <span id="pdflatex-progress-pct">0%</span>
+                    </div>
+                    <div class="engine-progress-bar">
+                      <div id="pdflatex-progress-fill" class="engine-progress-fill" style="width: 0%;"></div>
+                    </div>
+                  </div>
+                </div>
+                <div class="engine-option-actions">
+                  <button id="btn-install-pdflatex" class="btn btn-xs btn-primary">📥 安装 pdfLaTeX</button>
+                  <button id="btn-select-pdflatex" class="btn btn-xs btn-subtle hidden">🔄 切换使用</button>
+                  <button id="btn-uninstall-pdflatex" class="btn btn-xs btn-danger-outline hidden" title="彻底删除便携版 TinyTeX 目录并释放磁盘空间">🗑️ 卸载</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- 1. Local Storage & Cache Card -->
           <div class="font-section-card mb-sm">
             <div class="font-section-header">
@@ -674,22 +752,22 @@
           <!-- 2. Engine & Runtime Card -->
           <div class="font-section-card mb-sm">
             <div class="font-section-header">
-              <span class="font-section-title">⚙️ 编译核心与运行模式</span>
-              <span class="font-badge badge-success">XeTeX Unicode 引擎</span>
+              <span class="font-section-title">🛡️ 便携安全与运行架构</span>
+              <span class="font-badge badge-success">零注册表污染</span>
             </div>
             <div class="storage-info-item">
-              <strong>本地编译器执行文件：</strong>
+              <strong>内置编译器执行文件：</strong>
               <code id="info-tectonic-path">bin\tectonic.exe (XeTeX Unicode)</code>
             </div>
             <div class="storage-info-item mb-0">
-              <strong>软件运行架构：</strong>
-              <code class="code-badge-success">✓ 免安装独立便携版 · 零系统注册表污染 · 不依赖任何外部大型发行版</code>
+              <strong>可选 pdfLaTeX 安装路径：</strong>
+              <code id="info-pdflatex-path">data\engines\TinyTeX (未安装时零占用)</code>
             </div>
           </div>
 
           <!-- 3. Cache Principles & Tips -->
           <div class="storage-tip mt-sm">
-            💡 <strong>按需下载原则</strong>：编写 LaTeX 时只在首次引入新包时联网下载并永久缓存至本地目录，后续永远秒开离线复用。
+            💡 <strong>智能双引擎机制</strong>：日常写作推荐内置 Tectonic（免安装极速编译）；若代码包含 <code>microtype</code> 或期刊严格限页，可按需一键安装便携版 TinyTeX (pdfLaTeX)，用完可随时彻底卸载。
           </div>
         </div>
 
@@ -789,10 +867,205 @@
             </div>
           </div>
         </div>
+
+        <!-- Pane 4: Major Revision Marked-up PDF & Diff Guide -->
+        <div id="settings-tab-revision" class="settings-tab-pane hidden">
+          <!-- Method 1 -->
+          <div class="font-section-card rev-method-card mb-sm">
+            <div class="font-section-header">
+              <span class="font-section-title">① 方法一：自定义 <code>\rev{...}</code> 开关宏（精准标红 · 最稳推荐）</span>
+              <div class="font-snippet-actions">
+                <button class="btn btn-xs btn-subtle btn-copy-snippet" data-code="\usepackage{xcolor}&#10;% 导出红字标注版保留下面这行；导出 Clean 版请注释掉它并启用下一行：&#10;\newcommand{\rev}[1]{\textcolor{red}{#1}}&#10;% \newcommand{\rev}[1]{#1}">📋 复制导言区</button>
+                <button id="btn-inject-rev-macro" class="btn btn-xs btn-primary">✍️ 一键注入到当前文档</button>
+              </div>
+            </div>
+
+            <div class="rev-guide-rows">
+              <div class="rev-guide-row">
+                <span class="rev-guide-tag tag-red">导出标注版</span>
+                <div class="rev-guide-code-group">
+                  <code>\usepackage{xcolor}</code>
+                  <code>\newcommand{\rev}[1]{\textcolor{red}{#1}}</code>
+                  <span class="rev-guide-hint">（注释掉下面的 Clean 行）</span>
+                </div>
+              </div>
+              <div class="rev-guide-row">
+                <span class="rev-guide-tag tag-clean">导出干净版</span>
+                <div class="rev-guide-code-group">
+                  <code>\newcommand{\rev}[1]{#1}</code>
+                  <span class="rev-guide-hint">（注释掉上面红色那行）</span>
+                </div>
+              </div>
+              <div class="rev-guide-row">
+                <span class="rev-guide-tag tag-body">正文怎么写</span>
+                <div class="rev-guide-code-group">
+                  <code>...\rev{这里放修改或新增的文字}...</code>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Method 2 -->
+          <div class="font-section-card rev-method-card mb-sm">
+            <div class="font-section-header">
+              <span class="font-section-title">② 方法二：标准 <code>changes</code> 宏包（Word 修订风格 · 带删除线）</span>
+              <div class="font-snippet-actions">
+                <button class="btn btn-xs btn-subtle btn-copy-snippet" data-code="\usepackage{changes}&#10;% 导出 Clean 干净版请注释上面这行，改用下面这行：&#10;% \usepackage[final]{changes}">📋 复制导言区</button>
+              </div>
+            </div>
+
+            <div class="rev-guide-rows">
+              <div class="rev-guide-row">
+                <span class="rev-guide-tag tag-red">导出标注版</span>
+                <div class="rev-guide-code-group">
+                  <code>\usepackage{changes}</code>
+                  <span class="rev-guide-hint">（注释掉下面的 [final] 行）</span>
+                </div>
+              </div>
+              <div class="rev-guide-row">
+                <span class="rev-guide-tag tag-clean">导出干净版</span>
+                <div class="rev-guide-code-group">
+                  <code>\usepackage[final]{changes}</code>
+                  <span class="rev-guide-hint">（注释掉上面那行，自动隐藏删除内容）</span>
+                </div>
+              </div>
+              <div class="rev-guide-row">
+                <span class="rev-guide-tag tag-body">正文怎么写</span>
+                <div class="rev-guide-code-group">
+                  <code>\added{新增}</code>
+                  <code>\deleted{删除}</code>
+                  <code>\replaced{新内容}{旧内容}</code>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Method 3: Automated Flexible Diff Generator -->
+          <div class="font-section-card rev-method-card rev-method-auto mb-0">
+            <div class="font-section-header">
+              <span class="font-section-title">③ 方法三：双版本 / 历史快照一键自动对比标注（免手工标记）</span>
+              <div class="font-snippet-actions">
+                <button id="btn-rev-save-baseline" class="btn btn-xs btn-subtle" title="将当前版本另存为带星标的基准快照，方便大修后随时对比">⭐ 存当前版为基准快照</button>
+              </div>
+            </div>
+
+            <!-- 1. Flexible Version & File Pickers -->
+            <div class="rev-selector-grid">
+              <div class="rev-side-box">
+                <div class="rev-side-title">📄 原版（修改前）</div>
+                <div class="rev-field">
+                  <label for="rev-old-source">版本来源</label>
+                  <select id="rev-old-source" class="rev-select"></select>
+                </div>
+                <div class="rev-field">
+                  <label for="rev-old-file">选择 .tex 文件</label>
+                  <select id="rev-old-file" class="rev-select"></select>
+                </div>
+              </div>
+
+              <div class="rev-side-box">
+                <div class="rev-side-title">📝 修改版（修订后）</div>
+                <div class="rev-field">
+                  <label for="rev-new-source">版本来源</label>
+                  <select id="rev-new-source" class="rev-select"></select>
+                </div>
+                <div class="rev-field">
+                  <label for="rev-new-file">选择 .tex 文件</label>
+                  <select id="rev-new-file" class="rev-select"></select>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. Custom Highlight Color & Strikethrough Settings -->
+            <div class="rev-style-panel">
+              <div class="rev-style-grid">
+                <div class="rev-field">
+                  <label for="rev-add-color">✨ 新增/修改颜色</label>
+                  <select id="rev-add-color" class="rev-select">
+                    <option value="red" selected>🔴 红色 (red)</option>
+                    <option value="blue">🔵 蓝色 (blue)</option>
+                    <option value="teal">🟢 青绿 (teal)</option>
+                    <option value="violet">🟣 紫色 (violet)</option>
+                    <option value="orange">🟠 橙色 (orange)</option>
+                    <option value="magenta">🌸 品红 (magenta)</option>
+                  </select>
+                </div>
+                <div class="rev-field">
+                  <label for="rev-del-style">✂️ 删除线样式</label>
+                  <select id="rev-del-style" class="rev-select">
+                    <option value="none" selected>不显示删除内容 (排版最稳)</option>
+                    <option value="sout">单横删除线 (\sout)</option>
+                    <option value="xout">斜交叉删除线 (\xout)</option>
+                    <option value="uwave">波浪线标注 (\uwave)</option>
+                  </select>
+                </div>
+                <div class="rev-field">
+                  <label for="rev-del-color">🎨 删除线颜色</label>
+                  <select id="rev-del-color" class="rev-select" disabled>
+                    <option value="red" selected>🔴 红色 (red)</option>
+                    <option value="gray">⚫ 灰色 (gray)</option>
+                    <option value="blue">🔵 蓝色 (blue)</option>
+                    <option value="violet">🟣 紫色 (violet)</option>
+                    <option value="orange">🟠 橙色 (orange)</option>
+                  </select>
+                </div>
+              </div>
+              <div id="rev-style-preview" class="rev-style-preview"></div>
+            </div>
+
+            <!-- 3. Strip Manual Markup Checkbox -->
+            <label class="rev-checkbox-row">
+              <input type="checkbox" id="rev-strip-manual" checked>
+              <span>自动忽略 <code>\rev{...}</code> / <code>\added{...}</code> / <code>\textcolor{...}{...}</code> 等人工标注外壳（混用方法一/二时只比对实质改动）</span>
+            </label>
+
+            <!-- 4. Save Location Options -->
+            <div class="rev-save-box">
+              <div class="rev-save-title">💾 标注版 (.tex) 保存位置 <span class="rev-guide-hint">（PDF 默认编译至预览区，可随时下载）</span></div>
+              <div class="rev-save-options">
+                <label class="rev-radio-label">
+                  <input type="radio" name="rev-save-mode" value="project_separate" checked>
+                  <span>📁 <strong>当前项目独立文件</strong>（生成 <code>*_marked.tex</code>，不覆盖原稿 · 推荐）</span>
+                </label>
+                <label class="rev-radio-label">
+                  <input type="radio" name="rev-save-mode" value="project_overwrite">
+                  <span>📝 <strong>覆盖当前项目修改版文件</strong>（视为最新版本，覆盖前自动快照备份）</span>
+                </label>
+                <label class="rev-radio-label">
+                  <input type="radio" name="rev-save-mode" value="custom_dir">
+                  <span>📂 <strong>保存到指定本机文件夹</strong>（导出 <code>*_marked.tex</code> 到任意路径）</span>
+                </label>
+              </div>
+              <div id="rev-custom-dir-row" class="rev-custom-dir-row hidden">
+                <input type="text" id="rev-custom-dir" class="rev-input" placeholder="输入或浏览选择本机文件夹路径，例如 C:\Users\22206\Desktop">
+                <button type="button" id="btn-rev-browse-dir" class="btn btn-xs btn-subtle">📁 浏览目录</button>
+              </div>
+            </div>
+
+            <div class="rev-action-bar">
+              <button id="btn-generate-revision-diff" class="btn btn-sm btn-primary">🚀 一键生成标准标注版并编译预览 PDF</button>
+            </div>
+            <div id="rev-progress-box" class="rev-progress-box hidden">
+              <div class="rev-progress-head">
+                <span id="rev-progress-text">⏳ 正在比对原版与修改版...</span>
+                <span id="rev-progress-pct" class="rev-progress-pct">0%</span>
+              </div>
+              <div class="rev-progress-track">
+                <div id="rev-progress-fill" class="rev-progress-fill" style="width: 0%"></div>
+              </div>
+            </div>
+            <div id="rev-diff-status" class="rev-status-banner hidden"></div>
+
+            <div class="storage-tip tip-success mt-sm">
+              ✅ <strong>100% Overleaf 通用保证</strong>：仅使用标准 <code>xcolor</code>/<code>ulem</code> 宏包，<strong>无私有指令</strong>，任何版本放到 Overleaf / TeX Live 都能直接编译打开。
+            </div>
+          </div>
+        </div>
       </div>
       <div class="modal-footer">
         <span class="settings-footer-tip">💡 快捷键：按 <strong>F2</strong> 或 <strong>Esc</strong> 可快速打开/关闭此面板</span>
-        <button class="btn btn-primary" id="btn-ok-storage">我知道了</button>
+        <button class="btn btn-subtle" id="btn-ok-storage">关闭窗口</button>
+        <button class="btn btn-primary hidden" id="btn-footer-generate-revision-diff">🚀 一键生成标准标注版并编译预览 PDF</button>
       </div>
     </div>
   </div>
@@ -859,6 +1132,31 @@
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-ok-word-count">我知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- File / Folder Drop Conflict Modal -->
+  <div id="modal-drop-conflict" class="modal-overlay hidden">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h3>⚠️ 目标位置已存在同名文件</h3>
+        <button class="modal-close" id="btn-close-drop-conflict">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="drop-conflict-desc" class="conflict-desc"></p>
+        <ul id="drop-conflict-list" class="conflict-list"></ul>
+        <div id="drop-conflict-rename-group" class="form-group" style="margin-top: 10px;">
+          <label for="drop-conflict-new-name">重命名后的名称</label>
+          <input type="text" id="drop-conflict-new-name" class="form-input" autocomplete="off" placeholder="请输入新文件名">
+          <div id="drop-conflict-error" class="conflict-error hidden"></div>
+        </div>
+        <p id="drop-conflict-multi-note" class="conflict-multi-note hidden"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-subtle" id="btn-conflict-cancel">取消</button>
+        <button class="btn btn-primary" id="btn-conflict-rename">重命名</button>
+        <button class="btn btn-danger" id="btn-conflict-overwrite">覆盖原文件</button>
       </div>
     </div>
   </div>
@@ -937,6 +1235,10 @@
             <tr>
               <td><strong>代码查找 / 全局替换</strong></td>
               <td><span class="shortcut-kbd">Ctrl</span>+<span class="shortcut-kbd">F</span> (查找) / <span class="shortcut-kbd">Ctrl</span>+<span class="shortcut-kbd">H</span> (替换)</td>
+            </tr>
+            <tr>
+              <td><strong>撤销 / 恢复撤销（重做）</strong></td>
+              <td><span class="shortcut-kbd">Ctrl</span>+<span class="shortcut-kbd">Z</span> / <span class="shortcut-kbd">Ctrl</span>+<span class="shortcut-kbd">Y</span> 或 <span class="shortcut-kbd">Ctrl</span>+<span class="shortcut-kbd">Shift</span>+<span class="shortcut-kbd">Z</span></td>
             </tr>
             <tr>
               <td><strong>学术快速排版（粗体/斜体/代码）</strong></td>
@@ -1043,6 +1345,8 @@
     <button class="context-menu-item" id="ctx-open-project">📂 打开此项目</button>
     <div class="context-menu-divider"></div>
     <button class="context-menu-item" id="ctx-export-zip">📦 导出为 ZIP</button>
+    <div class="context-menu-divider"></div>
+    <button class="context-menu-item danger" id="ctx-delete-project">🗑️ 删除此项目</button>
   </div>
 
   <!-- Custom File Tree Context Menu (Files and Folders) -->
@@ -1075,8 +1379,27 @@
     <button class="context-menu-item" id="ctx-edit-wordcount">📊 字数统计</button>
   </div>
 
+  <div id="math-insert-popover" class="math-insert-popover hidden" role="dialog" aria-label="插入数学公式与符号"></div>
   <div id="quick-toast" class="quick-toast"></div>
 
-  <script defer src="/static/app.js?v=5.8" charset="UTF-8"></script>
+  <script defer src="/static/app.js?v=5.46" charset="UTF-8"></script>
+  <script>
+    window.addEventListener('DOMContentLoaded', () => {
+      const p = new URLSearchParams(window.location.search);
+      if (p.get('theme') === 'dark') {
+        document.body.setAttribute('data-theme', 'dark');
+        localStorage.setItem('paperleaf_theme', 'dark');
+      }
+      if (p.get('filter')) {
+        localStorage.setItem('paperleaf_pdf_filter', p.get('filter'));
+      }
+      if (p.get('modal') === 'templates') {
+        setTimeout(() => {
+          const m = document.getElementById('modal-new-project');
+          if (m) m.classList.remove('hidden');
+        }, 800);
+      }
+    });
+  </script>
 </body>
 </html>
