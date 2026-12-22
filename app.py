@@ -409,25 +409,29 @@ def list_project_files(project_id):
         # Prune dirs in-place to avoid descending into build, .history, __pycache__
         dirs[:] = [d for d in dirs if d not in ("build", ".history", "__pycache__")]
         for d in dirs:
-            r_path = os.path.relpath(os.path.join(root, d), p_dir).replace("\\", "/")
+            full_dir = os.path.join(root, d)
+            r_path = os.path.relpath(full_dir, p_dir).replace("\\", "/")
             files_list.append({
                 "name": d,
                 "path": r_path,
+                "abs_path": os.path.abspath(full_dir),
                 "is_dir": True,
                 "ext": "folder"
             })
         for f in files:
             if f == "meta.json" or f.endswith(".zip") or f == "ctex-fontset-fandol.def" or (f.startswith("Fandol") and f.endswith(".otf")):
                 continue
-            r_path = os.path.relpath(os.path.join(root, f), p_dir).replace("\\", "/")
+            full_file = os.path.join(root, f)
+            r_path = os.path.relpath(full_file, p_dir).replace("\\", "/")
             ext = os.path.splitext(f)[1].lower().lstrip(".")
             is_root = (r_path.lower() == root_doc.lower())
             files_list.append({
                 "name": f,
                 "path": r_path,
+                "abs_path": os.path.abspath(full_file),
                 "is_dir": False,
                 "ext": ext,
-                "size": os.path.getsize(os.path.join(root, f)),
+                "size": os.path.getsize(full_file),
                 "is_root": is_root
             })
             
@@ -441,7 +445,7 @@ def list_project_files(project_id):
         return key
 
     files_list.sort(key=sort_key)
-    return jsonify({"files": files_list, "root_document": root_doc})
+    return jsonify({"files": files_list, "root_document": root_doc, "project_dir": os.path.abspath(p_dir)})
 
 @app.route("/api/projects/<project_id>/set_root_document", methods=["POST"])
 def set_root_document(project_id):

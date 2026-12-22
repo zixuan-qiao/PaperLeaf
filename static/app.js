@@ -20,6 +20,8 @@ let projectCitations = [];
 let projectLabels = [];
 let projectCustomCommands = [];
 let projectFilesCache = [];
+let currentProjectDiskDir = '';
+let cachedProjectsRootDir = '';
 let synctexBroadcastChannel = null;
 
 async function fetchProjectCitations() {
@@ -1981,10 +1983,12 @@ function showFileTreeContextMenu(e, fileItem) {
   const btnNewFile = document.getElementById('ctx-tree-new-file');
   const btnUpload = document.getElementById('ctx-tree-upload');
   const btnCopyPath = document.getElementById('ctx-tree-copy-path');
+  const btnCopyAbsPath = document.getElementById('ctx-tree-copy-abs-path');
   const btnDelete = document.getElementById('ctx-tree-delete');
 
   if (btnRename) btnRename.style.display = 'flex';
   if (btnCopyPath) btnCopyPath.style.display = 'flex';
+  if (btnCopyAbsPath) btnCopyAbsPath.style.display = 'flex';
   if (btnDelete) btnDelete.style.display = 'flex';
 
   if (isDir) {
@@ -2002,7 +2006,7 @@ function showFileTreeContextMenu(e, fileItem) {
   }
 
   menu.classList.remove('hidden');
-  positionContextMenu(menu, e.clientX, e.clientY, 200, isDir ? 230 : 200);
+  positionContextMenu(menu, e.clientX, e.clientY, 210, isDir ? 260 : 230);
 }
 
 function initFileTreeContextMenu() {
@@ -2154,6 +2158,65 @@ function initFileTreeContextMenu() {
         }).catch(() => {
           showQuickToast(`✓ 路径: ${p}`);
         });
+      }
+    });
+  }
+
+  const copyPlainTextFallback = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) return true;
+      } catch (_) {}
+      return false;
+    }
+  };
+
+  const resolveAbsoluteTreePath = async (fileItem) => {
+    if (!fileItem || !fileItem.path) return '';
+    if (fileItem.abs_path) return fileItem.abs_path;
+    let baseDir = currentProjectDiskDir;
+    if (!baseDir) {
+      if (!cachedProjectsRootDir) {
+        try {
+          const res = await fetch('/api/system/info');
+          const info = await res.json();
+          if (info && info.projects_dir) cachedProjectsRootDir = info.projects_dir;
+        } catch (e) {}
+      }
+      if (cachedProjectsRootDir && currentProjectId) {
+        const sep = cachedProjectsRootDir.includes('\\') ? '\\' : '/';
+        baseDir = `${cachedProjectsRootDir.replace(/[\\/]+$/, '')}${sep}${currentProjectId}`;
+      }
+    }
+    if (!baseDir) return fileItem.path;
+    const sep = baseDir.includes('\\') ? '\\' : '/';
+    const relNative = fileItem.path.replace(/^[\\/]+/, '').replace(/[\\/]+/g, sep);
+    return `${baseDir.replace(/[\\/]+$/, '')}${sep}${relNative}`;
+  };
+
+  const btnCopyAbsPath = document.getElementById('ctx-tree-copy-abs-path');
+  if (btnCopyAbsPath) {
+    btnCopyAbsPath.addEventListener('click', async () => {
+      if (!activeContextFile) return;
+      const f = activeContextFile;
+      hideAllCustomContextMenus();
+      const absPath = await resolveAbsoluteTreePath(f);
+      const copied = await copyPlainTextFallback(absPath);
+      if (copied) {
+        showQuickToast(`✓ 已复制绝对路径: ${absPath}`);
+      } else {
+        prompt('请按 Ctrl+C 复制绝对路径：', absPath);
       }
     });
   }
@@ -2350,6 +2413,9 @@ async function loadFileTree(projectId = currentProjectId) {
   try {
     const res = await fetch(`/api/projects/${projectId}/files`);
     const data = await res.json();
+    if (data && data.project_dir) {
+      currentProjectDiskDir = data.project_dir;
+    }
     renderFileTree(data.files || []);
   } catch (err) {
     console.error('Failed to load file tree:', err);
@@ -3771,7 +3837,8 @@ function initOutlineResizer() {
   }
 }
 
-async function switchActiveFile(relPath) {
+async function switchActiveFile(relPath, options = {}) {
+  const skipSave = Boolean(options && options.skipSave);
   // If user requested a non-editable media/view-only file, route to previewMediaFile
   if (!isEditableFile(relPath)) {
     const ext = relPath.split('.').pop().toLowerCase();
@@ -3812,19 +3879,21 @@ async function switchActiveFile(relPath) {
   }
 
   // Save previous file's undo/redo history in memory before switching away
-  const prevFileKey = (currentProjectId && currentActiveFile && isEditableFile(currentActiveFile))
-    ? `${currentProjectId}::${currentActiveFile}`
-    : null;
-  if (prevFileKey && editor && typeof editor.getHistory === 'function') {
-    _editorHistoryCache.set(prevFileKey, {
-      content: editor.getValue(),
-      history: editor.getHistory()
-    });
-  }
+  if (!skipSave) {
+    const prevFileKey = (currentProjectId && currentActiveFile && isEditableFile(currentActiveFile))
+      ? `${currentProjectId}::${currentActiveFile}`
+      : null;
+    if (prevFileKey && editor && typeof editor.getHistory === 'function') {
+      _editorHistoryCache.set(prevFileKey, {
+        content: editor.getValue(),
+        history: editor.getHistory()
+      });
+    }
 
-  // Flush save previous file first only if it was an editable file
-  if (isEditableFile(currentActiveFile)) {
-    await saveContent();
+    // Flush save previous file first only if it was an editable file
+    if (isEditableFile(currentActiveFile)) {
+      await saveContent();
+    }
   }
   currentActiveFile = relPath;
   openEditorTab(relPath);
@@ -3897,6 +3966,19 @@ async function switchActiveFile(relPath) {
 let currentUploadTargetDir = '';
 
 async function deleteProjectFile(relPath) {
+  const isActiveAffected = Boolean(
+    currentActiveFile && (currentActiveFile === relPath || currentActiveFile.startsWith(relPath + '/'))
+  );
+  if (isActiveAffected) {
+    if (saveDebounceTimer) {
+      clearTimeout(saveDebounceTimer);
+      saveDebounceTimer = null;
+    }
+    if (compileDebounceTimer) {
+      clearTimeout(compileDebounceTimer);
+      compileDebounceTimer = null;
+    }
+  }
   try {
     const res = await fetch(`/api/projects/${currentProjectId}/delete_file`, {
       method: 'POST',
@@ -3905,13 +3987,25 @@ async function deleteProjectFile(relPath) {
     });
     const data = await res.json();
     if (data.success) {
+      if (currentProjectId) {
+        const prefix = `${currentProjectId}::`;
+        for (const key of Array.from(_editorHistoryCache.keys())) {
+          if (key === prefix + relPath || key.startsWith(prefix + relPath + '/')) {
+            _editorHistoryCache.delete(key);
+          }
+        }
+      }
       const rootDoc = getActiveRootDocument();
       openEditorTabs = openEditorTabs.filter(p => p !== relPath && !p.startsWith(relPath + '/'));
       if (!openEditorTabs.includes(rootDoc)) {
         openEditorTabs.unshift(rootDoc);
       }
-      if (currentActiveFile === relPath || currentActiveFile.startsWith(relPath + '/')) {
-        await switchActiveFile(rootDoc);
+      if (isActiveAffected) {
+        if (saveDebounceTimer) {
+          clearTimeout(saveDebounceTimer);
+          saveDebounceTimer = null;
+        }
+        await switchActiveFile(rootDoc, { skipSave: true });
       } else {
         loadFileTree();
         renderEditorTabs();
@@ -4016,6 +4110,7 @@ async function selectProject(projectId, cachedMeta = null) {
   isSwitchingProject = true;
   isSwitchingFile = true;
   projectFilesCache = [];
+  currentProjectDiskDir = '';
   projectCitations = [];
   projectLabels = [];
   projectCustomCommands = [];
@@ -4120,6 +4215,9 @@ async function selectProject(projectId, cachedMeta = null) {
     setSaveStatus('saved');
 
     // Render file tree & outline
+    if (fileTreeData && fileTreeData.project_dir) {
+      currentProjectDiskDir = fileTreeData.project_dir;
+    }
     renderFileTree(fileTreeData.files || []);
     updateOutline();
     initSynctexBroadcastChannel();
@@ -7244,7 +7342,9 @@ const MATH_POPOVER_CATEGORIES = [
           { sym: 'ℝ', cmd: '\\mathbb', tpl: '\\mathbb{$1}', title: '黑板粗体 ℝ, ℕ, 𝔼' },
           { sym: 'ℒ', cmd: '\\mathcal', tpl: '\\mathcal{$1}', title: '数学花体 ℒ, ℋ, 𝒪' },
           { sym: 'dx', cmd: '\\mathrm', tpl: '\\mathrm{$1}', title: '正体罗马体 \\mathrm{...}' },
-          { sym: 'T', cmd: '\\text', tpl: '\\text{$1}', title: '公式内正体文本 \\text{...}' }
+          { sym: 'T', cmd: '\\text', tpl: '\\text{$1}', title: '公式内正体文本 \\text{...}' },
+          { sym: 'it', symClass: 'is-italic', cmd: '\\mathit', tpl: '\\mathit{$1}', title: '紧凑数学斜体（多字母词/大写希腊字母） \\mathit{...}' },
+          { sym: 'T', symClass: 'is-italic', cmd: '\\textit', tpl: '\\textit{$1}', title: '公式内斜体文本（保留空格） \\textit{...}' }
         ]
       }
     ]
@@ -7424,7 +7524,8 @@ function initMathInsertPopover() {
         tile.type = 'button';
         tile.className = 'math-pop-tile';
         tile.title = item.title || item.cmd;
-        tile.innerHTML = `<span class="math-tile-sym">${escapeHtml(item.sym)}</span><span class="math-tile-cmd">${escapeHtml(item.cmd)}</span>`;
+        const symCls = item.symClass ? `math-tile-sym ${item.symClass}` : 'math-tile-sym';
+        tile.innerHTML = `<span class="${symCls}">${escapeHtml(item.sym)}</span><span class="math-tile-cmd">${escapeHtml(item.cmd)}</span>`;
         tile.addEventListener('mousedown', (e) => e.preventDefault());
         tile.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -7517,6 +7618,8 @@ function initFormatToolbar() {
 
 // --- 13. Real-Time Math Formula Preview (KaTeX Floating Tooltip) ---
 let _mathPreviewTimer = null;
+let _activeMathKey = null;
+let _dismissedMathKey = null;
 
 function sanitizeMathForKatex(rawMath, envName = null) {
   if (!rawMath) return '';
@@ -7609,7 +7712,8 @@ function detectMathAtCursor(cm) {
           math: parts.join('\n').trim(),
           isDisplay: true,
           type: 'environment',
-          envName: openEnv
+          envName: openEnv,
+          key: 'env:' + openEnv + ':' + openLine
         };
       }
     }
@@ -7624,14 +7728,16 @@ function detectMathAtCursor(cm) {
         return {
           math: curLine.slice(idxB + 2, idxE).trim(),
           isDisplay: true,
-          type: 'bracket'
+          type: 'bracket',
+          key: 'brk:' + lineIdx + ':' + idxB
         };
       }
     } else if (ch >= idxB) {
       return {
         math: curLine.slice(idxB + 2, ch).trim(),
         isDisplay: true,
-        type: 'bracket'
+        type: 'bracket',
+        key: 'brk:' + lineIdx + ':' + idxB
       };
     }
   }
@@ -7670,7 +7776,8 @@ function detectMathAtCursor(cm) {
           return {
             math: curLine.slice(d1 + step1, d2).trim(),
             isDisplay: isDouble,
-            type: 'dollar'
+            type: 'dollar',
+            key: 'dol:' + lineIdx + ':' + d1
           };
         }
         foundClose = true;
@@ -7686,7 +7793,8 @@ function detectMathAtCursor(cm) {
         return {
           math: curLine.slice(d1 + step1, ch).trim(),
           isDisplay: isDouble,
-          type: 'dollar'
+          type: 'dollar',
+          key: 'dol:' + lineIdx + ':' + d1
         };
       }
       idx += step1;
@@ -7844,8 +7952,19 @@ function updateMathPreview(cm) {
 
   const mathInfo = detectMathAtCursor(cm);
   if (!mathInfo) {
+    _activeMathKey = null;
+    _dismissedMathKey = null;
     hideMathTooltip();
     return;
+  }
+
+  _activeMathKey = mathInfo.key || null;
+  if (_dismissedMathKey && _activeMathKey === _dismissedMathKey) {
+    hideMathTooltip();
+    return;
+  }
+  if (_dismissedMathKey && _activeMathKey !== _dismissedMathKey) {
+    _dismissedMathKey = null;
   }
 
   const { math, isDisplay, envName } = mathInfo;
@@ -7882,6 +8001,20 @@ function scheduleMathPreviewUpdate(cm) {
 }
 
 function initMathPreview(cm) {
+  const closeBtn = document.getElementById('math-preview-close');
+  if (closeBtn && !closeBtn.dataset.bound) {
+    closeBtn.dataset.bound = '1';
+    closeBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    closeBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      _dismissedMathKey = _activeMathKey;
+      hideMathTooltip();
+    });
+  }
   if (cm && typeof cm.getCursor === 'function') {
     scheduleMathPreviewUpdate(cm);
   }

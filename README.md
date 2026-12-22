@@ -12,7 +12,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License" />
   <img src="https://img.shields.io/badge/platform-Windows-0078D6.svg?logo=windows" alt="Platform" />
-  <img src="https://img.shields.io/badge/engine-Tectonic-brightgreen.svg" alt="Engine" />
+  <img src="https://img.shields.io/badge/engine-Tectonic%20%2B%20pdfLaTeX-brightgreen.svg" alt="Engine" />
   <img src="https://img.shields.io/badge/editor-CodeMirror-orange.svg" alt="Editor" />
   <img src="https://img.shields.io/badge/viewer-PDF.js-red.svg" alt="Viewer" />
 </p>
@@ -30,8 +30,12 @@
 **PaperLeaf** 为学术科研人员量身打造：
 - 🚀 **智能双引擎架构（免配 Tectonic + 可选便携 pdfLaTeX）**：
   - **内置免配置 Tectonic (XeTeX)**：仅在首次使用宏包时自动按需下载并缓存，告别数小时的冗长安装与庞大环境。
-  - **一键便携 TinyTeX (pdfLaTeX)**：针对使用 `microtype` 或严格限制页数的顶会/期刊（如 `IEEEtran`、`elsarticle`、`cas-dc`），支持在设置中心一键安装约 70 MB 便携版 TinyTeX（可随时彻底卸载），支持 `tlmgr` 自动补包，实现 **Overleaf 页数 1:1 精准对齐**。
+  - **一键便携 TinyTeX (pdfLaTeX) 与自动补包自愈**：针对使用 `microtype` 或严格限制页数的顶会/期刊（如 `IEEEtran`、`acmart`、`elsarticle`、`llncs`），支持一键安装便携版 TinyTeX（可随时彻底卸载）；内置丰富的 `.sty`/`.bst` 包映射与 `tlmgr` 自愈机制（自动同步包索引、自动补装 `cm-super` 修复 `microtype` 位图字体报错、自动下载缺失 `.bst` 文献样式并联动 BibTeX 多轮交叉引用彻底消除 `[?]`），实现 **Overleaf 页数 1:1 精准对齐**。
   - **排版与字体智能诊断**：自动识别字体降级（如 Times 降级宽体、STIX/Charis 缺失等）与引擎需求，给出弹窗级一键修复建议。
+
+<p align="center">
+  <img src="docs/images/paperleaf_engine.png" alt="Dual-Engine Management" width="760" style="border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,0.12);" />
+</p>
 - 🛡️ **0 污染 C 盘空间**：程序代码、编译核心、可选引擎、宏包缓存与项目文件**全部锁定在便携目录下**，坚决不占系统盘与注册表空间。
 - ⚡ **左侧代码，右侧毫秒级编译**：输入停止即触发自动防抖编译，也可通过 `Ctrl + S` 瞬间触发，支持多文档独立编译与精准锚点定位。
 - 🎯 **1:1 对齐 Overleaf 双向跳转（SyncTeX）与内链漫游**：
@@ -42,10 +46,10 @@
   - 📖 **`\cite{...}` 文献自动填充**：实时感知项目内所有的 `.bib` 文献库，输入 `\cite{` 瞬间弹出文献 Key 候选列表，清晰预览论文标题与第一作者，回车直接补齐；
   - 🏷️ **`\ref{...}` / `\eqref{...}` 智能匹配**：自动解析工程内所有 `\label{fig:...}`、`\label{tab:...}` 和 `\label{eq:...}`，敲入 `\ref{` 快速模糊匹配目标图表公式，无需手动翻找；
   - 🧩 **全工程自定义宏与插图路径补全**：自动扫描 `.tex`/`.sty`/`.cls` 中的 `\newcommand`、`\NewDocumentCommand`、`\DeclareMathOperator` 等自定义命令并实时提示；输入 `\includegraphics{` 自动联想工程内插图路径；
-  - ⚡ **学术级代码片段（Snippets）与可视化公式面板**：内置 `equation`、`figure`、`table`、`itemize` 等高频环境；新增 **「∑ 数学公式」可视化下拉弹窗**，一键插入常见数学符号、希腊字母与公式骨架，并配备快捷撤销/重做工具栏按钮；
+  - ⚡ **学术级代码片段（Snippets）与可视化公式面板**：内置 `equation`、`figure`、`table`、`itemize` 等高频环境；**「∑ 数学公式」可视化下拉弹窗**支持一键插入常见数学符号、希腊字母、`\mathit` / `\textit` 等字体样式与公式骨架，并配备快捷撤销/重做工具栏按钮；
   - 🔒 **成对符号智能自闭合**：输入 `{`、`[`、`(`、`$` 自动成对补齐，配合 Backspace 智能联退，大幅提升学术输入效率；
   - 📂 **LaTeX 代码结构折叠 (Code Folding)**：行号旁原生支持 `\begin{...}` 环境块、章节与括号代码折叠展开，长篇大作排版一目了然。
-- 📐 **数学公式光标实时预览（KaTeX）**：当光标移至 `$ ... $` 或 `equation` 环境内，上方自动浮现印刷级矢量公式卡片与智能输入语法提示。
+- 📐 **数学公式光标实时预览（KaTeX）**：当光标移至 `$ ... $` 或 `equation` 环境内，上方自动浮现印刷级矢量公式卡片与语法提示，右上角支持一键临时关闭（`×`）以免遮挡源码，切换公式时自动恢复。
 - 🏛️ **预置 6 大主流学术模板库 (Templates Gallery)**：
   - ⚡ **IEEE 会议论文 (IEEEtran)**：计算机/电气顶会标配双栏规范，内置公式、图表、关键词与作者栏；
   - 🏛️ **ACM 学术会议 (acmart)**：ACM SIGCONF 官方双栏标准会议规范（适合 SIGMOD, KDD, CHI 等）；
@@ -68,11 +72,15 @@
   - **双版本 / 历史快照一键自动对比**：灵活选取原版与修改版（支持跨当前文件与任意历史快照），智能保护公式、表格与算法块结构，自动剥离旧标注外壳仅比对实质改动；
   - **自定义高亮与删除线样式**：支持多种新增高亮颜色与 `\sout` / `\xout` / `\uwave` 删除线样式，仅生成 100% 兼容 Overleaf 的标准 `xcolor` / `ulem` 源码，并可导出独立 `*_marked.tex` 或直接编译预览标注 PDF；
   - **一键开关宏 & `changes` 指引**：支持一键向导言区注入 `\rev{...}` 开关宏，导出标注版与 Clean 干净版秒级切换。
+
+<p align="center">
+  <img src="docs/images/paperleaf_revision.png" alt="Major Revision Diff Showcase" width="760" style="border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,0.12);" />
+</p>
 - 🖥️ **独立双屏分离渲染器 (Dual-Screen Detached Viewer)**：一键弹出独立 PDF 视窗，支持在第二显示器上全屏实时联动预览（含内链跳转与护眼滤镜）。
 - 🔤 **离线中文字体套件 (Fandol Fonts)**：内置开源 Fandol 字族与 CTeX 字体映射定义，开箱即用免安装系统字体。
 - 📁 **现代学术 IDE 工作流**：
   - **多标签页（Multi-Tabs）**：支持打开多个 `.tex`、`.bib`、`.cls` 及插图文件，支持滚轮横向切换与快捷关闭。
-  - **多级文件树拖拽整理与冲突安全**：支持直接拖拽移动文件/文件夹、自定义重命名/覆盖冲突处理弹窗，自动同步更新主文档路径。
+  - **多级文件树拖拽整理与路径快捷操作**：支持直接拖拽移动文件/文件夹、自定义重命名/覆盖冲突处理弹窗、自动同步主文档路径；右键菜单支持一键 **复制相对路径 / 复制绝对路径**，且删除正在编辑文件时精准清理定时器杜绝竞态回写。
   - **章节大纲树全部展开/收起与边栏折叠**：大纲支持一键展开/收起并记住折叠状态；左侧目录与右侧 PDF 分栏条均配有 Overleaf 风格快捷折叠耳标（一键进入纯代码/沉浸视图）。
   - **智能半屏贴边自适应（Responsive Snap）**：窗口半屏贴边时项目抽屉自动折叠，空间完全留给双栏写作；拉大时自动恢复。
   - **矢量插图平移漫游与无级缩放**：图片和矢量 PDF 均支持小手抓取拖拽（`cursor: grab`）与 `Ctrl + 滚轮` 平滑锚点缩放。

@@ -45,7 +45,27 @@ COMMON_LATEX_FILE_TO_PKG = {
     "booktabs.sty": "booktabs",
     "multirow.sty": "multirow",
     "makecell.sty": "makecell",
-    "balance.sty": "balance",
+    "balance.sty": "preprint",
+    "subfig.sty": "subfig",
+    "threeparttable.sty": "threeparttable",
+    "tabularx.sty": "tools",
+    "longtable.sty": "tools",
+    "array.sty": "tools",
+    "verbatim.sty": "tools",
+    "xspace.sty": "tools",
+    "soul.sty": "soul",
+    "ulem.sty": "ulem",
+    "adjustbox.sty": "adjustbox",
+    "collectbox.sty": "collectbox",
+    "etoolbox.sty": "etoolbox",
+    "xifthen.sty": "xifthen",
+    "ifmtarg.sty": "ifmtarg",
+    "pifont.sty": "psnfss",
+    "times.sty": "psnfss",
+    "mathptmx.sty": "psnfss",
+    "helvet.sty": "psnfss",
+    "courier.sty": "psnfss",
+    "__cm_super__": "cm-super",
     "hyperref.sty": "hyperref",
     "url.sty": "url",
     "xcolor.sty": "xcolor",
@@ -70,9 +90,18 @@ COMMON_LATEX_FILE_TO_PKG = {
     "tikz.sty": "pgf",
     "pgfplots.sty": "pgfplots",
     "IEEEtran.cls": "ieeetran",
+    "IEEEtran.bst": "ieeetran",
     "acmart.cls": "acmart",
+    "ACM-Reference-Format.bst": "acmart",
     "elsarticle.cls": "elsarticle",
+    "elsarticle-num.bst": "elsarticle",
+    "elsarticle-harv.bst": "elsarticle",
+    "elsarticle-num-names.bst": "elsarticle",
     "llncs.cls": "llncs",
+    "splncs04.bst": "llncs",
+    "plainnat.bst": "natbib",
+    "abbrvnat.bst": "natbib",
+    "unsrtnat.bst": "natbib",
 }
 
 
@@ -441,6 +470,29 @@ def _install_worker(project_dir=None, auto_switch=True):
         _VERSION_CACHE.pop(pdflatex_exe, None)
         ver = _get_exe_version(pdflatex_exe)
 
+        tlmgr_bat = os.path.join(os.path.dirname(pdflatex_exe), "tlmgr.bat" if sys.platform == "win32" else "tlmgr")
+        if os.path.exists(tlmgr_bat):
+            _update_install_state(
+                status="verifying",
+                percent=95,
+                message="正在同步 tlmgr 包索引以支持自动补全缺失宏包...",
+            )
+            try:
+                upd_env = os.environ.copy()
+                upd_env["PATH"] = os.path.dirname(pdflatex_exe) + os.pathsep + upd_env.get("PATH", "")
+                subprocess.run(
+                    [tlmgr_bat, "update", "--self"],
+                    env=upd_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=90,
+                    creationflags=CREATION_FLAGS,
+                )
+            except Exception:
+                pass
+
         if os.path.exists(tmp_installer):
             try:
                 os.remove(tmp_installer)
@@ -591,7 +643,7 @@ def parse_pdflatex_errors(log_text):
 
 
 def _extract_missing_tlmgr_target(log_text):
-    m = re.search(r"! LaTeX Error: File `([^']+)' not found\.", log_text)
+    m = re.search(r"(?:^|!\s*|[a-zA-Z0-9_./\\-]+:\d+:\s*)LaTeX Error: File `([^']+)' not found\.", log_text, re.MULTILINE)
     if m:
         return m.group(1).strip()
     m_font = re.search(r"! Font [^=]+=([a-zA-Z0-9_-]+) at [^\r\n]+ not loadable: Metric \(TFM\) file not found", log_text)
@@ -600,52 +652,104 @@ def _extract_missing_tlmgr_target(log_text):
     # Catch silent \file_if_exist fallback in Elsevier cas-dc / cas-sc templates
     if "Stix and Charis fonts are not available" in log_text:
         return "stix.sty"
+    # Catch microtype failing on bitmap T1 Computer Modern / cmss fonts
+    if "auto expansion is only possible with scalable fonts" in log_text:
+        return "__cm_super__"
     return None
 
 
-def _auto_install_missing_package(tlmgr_path, missing_file, env):
+def _run_tlmgr_cmd(tlmgr_path, args, env, timeout=60):
+    res = subprocess.run(
+        [tlmgr_path] + args,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=CREATION_FLAGS,
+    )
+    combined = (res.stdout or "") + "\n" + (res.stderr or "")
+    return res.returncode, combined
+
+
+def _auto_install_missing_package(tlmgr_path, missing_file, env, self_updated_flag=None):
     if not tlmgr_path or not os.path.exists(tlmgr_path):
         return False, None
-    pkg_name = COMMON_LATEX_FILE_TO_PKG.get(missing_file) or COMMON_LATEX_FILE_TO_PKG.get(os.path.basename(missing_file))
-    if not pkg_name:
+
+    def ensure_tlmgr_updated(output_text):
+        if "tlmgr itself needs to be updated" not in output_text and "tlmgr update --self" not in output_text:
+            return False
+        if self_updated_flag is not None and self_updated_flag.get("done"):
+            return False
+        if self_updated_flag is not None:
+            self_updated_flag["done"] = True
         try:
-            search_res = subprocess.run(
-                [tlmgr_path, "search", "--global", "--file", f"/{os.path.basename(missing_file)}"],
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=35,
-                creationflags=CREATION_FLAGS,
+            rc_u, _ = _run_tlmgr_cmd(tlmgr_path, ["update", "--self"], env, timeout=120)
+            return rc_u == 0
+        except Exception:
+            return False
+
+    def search_pkg_name():
+        try:
+            _, out = _run_tlmgr_cmd(
+                tlmgr_path,
+                ["search", "--global", "--file", f"/{os.path.basename(missing_file)}"],
+                env,
+                timeout=45,
             )
-            for line in (search_res.stdout or "").splitlines():
+            if ensure_tlmgr_updated(out):
+                _, out = _run_tlmgr_cmd(
+                    tlmgr_path,
+                    ["search", "--global", "--file", f"/{os.path.basename(missing_file)}"],
+                    env,
+                    timeout=45,
+                )
+            for line in out.splitlines():
                 m_pkg = re.match(r"^([a-zA-Z0-9_-]+):\s*$", line.strip())
                 if m_pkg:
-                    pkg_name = m_pkg.group(1)
-                    break
+                    return m_pkg.group(1)
         except Exception:
             pass
-    if not pkg_name:
+        return None
+
+    candidates = []
+    mapped = COMMON_LATEX_FILE_TO_PKG.get(missing_file) or COMMON_LATEX_FILE_TO_PKG.get(os.path.basename(missing_file))
+    if mapped:
+        candidates.append(mapped)
+
+    searched = None
+    if not mapped:
+        searched = search_pkg_name()
+        if searched and searched not in candidates:
+            candidates.append(searched)
         stem = os.path.splitext(os.path.basename(missing_file))[0].lower()
-        if stem:
-            pkg_name = stem
-    if not pkg_name:
-        return False, None
-    try:
-        inst_res = subprocess.run(
-            [tlmgr_path, "install", pkg_name],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=90,
-            creationflags=CREATION_FLAGS,
-        )
-        return inst_res.returncode == 0, pkg_name
-    except Exception:
-        return False, pkg_name
+        if stem and stem not in candidates:
+            candidates.append(stem)
+
+    tried = set()
+    idx = 0
+    while idx < len(candidates):
+        pkg_name = candidates[idx]
+        idx += 1
+        if not pkg_name or pkg_name in tried:
+            continue
+        tried.add(pkg_name)
+        try:
+            dl_timeout = 240 if pkg_name == "cm-super" else 120
+            rc_i, out_i = _run_tlmgr_cmd(tlmgr_path, ["install", pkg_name], env, timeout=dl_timeout)
+            if rc_i != 0 and ensure_tlmgr_updated(out_i):
+                rc_i, out_i = _run_tlmgr_cmd(tlmgr_path, ["install", pkg_name], env, timeout=dl_timeout)
+            if rc_i == 0:
+                return True, pkg_name
+            # If hardcoded map or stem guess didn't exist in repo, fall back to live tlmgr file search
+            if mapped and idx == len(candidates):
+                searched = search_pkg_name()
+                if searched and searched not in tried:
+                    candidates.append(searched)
+        except Exception:
+            pass
+    return False, (candidates[0] if candidates else None)
 
 
 def compile_with_pdflatex(p_dir, tex_path, build_dir, timeout=120):
@@ -668,6 +772,7 @@ def compile_with_pdflatex(p_dir, tex_path, build_dir, timeout=120):
 
     logs = []
     attempted_pkgs = set()
+    self_updated_flag = {"done": False}
 
     def run_pdflatex_pass():
         cmd = [
@@ -694,42 +799,78 @@ def compile_with_pdflatex(p_dir, tex_path, build_dir, timeout=120):
 
     rc = 1
     out = ""
-    for _ in range(8):
+    for _ in range(25):
         rc, out = run_pdflatex_pass()
         logs.append(out)
         missing_file = _extract_missing_tlmgr_target(out)
         if missing_file and missing_file not in attempted_pkgs and tlmgr_path and info.get("source") == "portable":
             attempted_pkgs.add(missing_file)
-            ok, pkg_name = _auto_install_missing_package(tlmgr_path, missing_file, env)
+            ok, pkg_name = _auto_install_missing_package(tlmgr_path, missing_file, env, self_updated_flag)
             if ok:
                 logs.append(f"[PaperLeaf/tlmgr] Auto-installed missing package '{pkg_name}' for '{missing_file}'\n")
                 continue
         break
 
     aux_path = os.path.join(build_dir, f"{doc_stem}.aux")
-    need_second_pass = False
+    bbl_path = os.path.join(build_dir, f"{doc_stem}.bbl")
+    blg_path = os.path.join(build_dir, f"{doc_stem}.blg")
+    need_bib_reruns = False
     if os.path.exists(aux_path) and bibtex_exe and os.path.exists(bibtex_exe):
         try:
             with open(aux_path, "r", encoding="utf-8", errors="ignore") as af:
                 aux_txt = af.read()
             if ("\\bibdata" in aux_txt or "\\citation" in aux_txt) and "\\bibstyle" in aux_txt:
-                bib_res = subprocess.run(
-                    [bibtex_exe, doc_stem],
-                    env=env,
-                    cwd=build_dir,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=60,
-                    creationflags=CREATION_FLAGS,
-                )
-                logs.append("\n--- BibTeX Pass ---\n" + (bib_res.stdout or "") + (bib_res.stderr or ""))
-                need_second_pass = True
+                attempted_bsts = set()
+                for _ in range(5):
+                    bib_res = subprocess.run(
+                        [bibtex_exe, doc_stem],
+                        env=env,
+                        cwd=build_dir,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=60,
+                        creationflags=CREATION_FLAGS,
+                    )
+                    bib_out = (bib_res.stdout or "") + "\n" + (bib_res.stderr or "")
+                    if os.path.exists(blg_path):
+                        try:
+                            with open(blg_path, "r", encoding="utf-8", errors="ignore") as bf:
+                                blg_txt = bf.read()
+                            if blg_txt:
+                                bib_out = bib_out + "\n" + blg_txt
+                        except Exception:
+                            pass
+                    logs.append("\n--- BibTeX Pass ---\n" + bib_out)
+                    m_bst = re.search(r"I couldn't open style file ([^\s\r\n]+)", bib_out)
+                    missing_bst = m_bst.group(1).strip() if m_bst else None
+                    if (
+                        missing_bst
+                        and missing_bst not in attempted_bsts
+                        and tlmgr_path
+                        and info.get("source") == "portable"
+                    ):
+                        attempted_bsts.add(missing_bst)
+                        ok_b, pkg_b = _auto_install_missing_package(tlmgr_path, missing_bst, env, self_updated_flag)
+                        if ok_b:
+                            logs.append(f"[PaperLeaf/tlmgr] Auto-installed missing BibTeX package '{pkg_b}' for '{missing_bst}'\n")
+                            continue
+                    break
+                need_bib_reruns = True
         except Exception as be:
             logs.append(f"\n[BibTeX Warning] {be}\n")
 
-    if need_second_pass or any(k in out for k in ("Rerun to get", "may have changed", "Package rerunfilecheck Warning")):
+    if need_bib_reruns:
+        # BibTeX needs 2 pdflatex passes: Pass 2 writes \bibcite into .aux, Pass 3 resolves [?] citations in body
+        rc, out = run_pdflatex_pass()
+        logs.append("\n--- pdfLaTeX Pass 2 (BibTeX resolve) ---\n" + out)
+        rc, out = run_pdflatex_pass()
+        logs.append("\n--- pdfLaTeX Pass 3 (BibTeX cross-refs) ---\n" + out)
+        if any(k in out for k in ("Rerun to get", "may have changed", "Package rerunfilecheck Warning")):
+            rc, out = run_pdflatex_pass()
+            logs.append("\n--- pdfLaTeX Pass 4 ---\n" + out)
+    elif any(k in out for k in ("Rerun to get", "may have changed", "Package rerunfilecheck Warning")):
         rc, out = run_pdflatex_pass()
         logs.append("\n--- pdfLaTeX Pass 2 ---\n" + out)
         if any(k in out for k in ("Rerun to get", "may have changed", "Package rerunfilecheck Warning")):
